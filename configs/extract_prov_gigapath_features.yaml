@@ -1,0 +1,14 @@
+metadata_path: /path/to/your/patches/metadata.json  # Set to your patch metadata JSON
+output_dir: extracted_features_gigapath
+model_name: "hf_hub:prov-gigapath/prov-gigapath"
+feature_dim: 1536
+batch_size: 32
+num_workers: 4
+csv_path: null
+sep_csv: ;
+stain: H&E
+case_ids: null
+max_samples: null
+experiment_name: prov_gigapath_extraction_256_False_resize_crop
+device: auto
+use_mixed_precision: true

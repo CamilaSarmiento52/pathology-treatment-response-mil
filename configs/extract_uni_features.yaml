@@ -1,0 +1,15 @@
+metadata_path: /path/to/your/patches/metadata.json  # Set to your patch metadata JSON
+output_dir: extracted_features_uni
+model_repo: MahmoodLab/uni
+feature_dim: 1024
+batch_size: 32
+num_workers: 4
+cache_dir: ./uni_cache
+csv_path: null
+sep_csv: ;
+stain: H&E
+case_ids: null
+max_samples: null
+experiment_name: uni_extraction_256_False_HE_resize_UNI
+device: auto
+use_mixed_precision: true

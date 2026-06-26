@@ -1,0 +1,16 @@
+# Set h5_path to your feature file before running.
+h5_path: ""
+output_dir: Paper/svm_classifier_loocv_results
+response_column: clinical_response
+label_mapping:
+  responder: 0
+  non-responder: 1
+param_grid:
+  svc__C: [0.01, 0.1, 1, 10]
+  svc__kernel: [linear]
+  svc__class_weight: [balanced]
+inner_cv: 3
+skip_hp_tuning: false
+use_scale: true
+wandb_project: SVM-Classifier-LOOCV
+use_wandb: true

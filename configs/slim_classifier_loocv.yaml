@@ -1,0 +1,27 @@
+# Set h5_path to your feature file before running.
+h5_path: ""
+output_dir: Paper/slim_classifier_loocv_results
+response_column: clinical_response
+label_mapping:
+  responder: 0
+  non-responder: 1
+
+# PCA dimensionality reduction (mandatory: GP trees are intractable at 768–1024-dim)
+pca_components: 50
+use_scale: true
+
+# SLIM-GSGP hyperparameters
+# SLIM+SIG2 uses sigmoid-activated inflate blocks, bounding output to (0,1)
+# which allows treating the output directly as P(non-responder) for AUC.
+slim_version: SLIM+SIG2
+pop_size: 100
+n_iter: 200
+p_inflate: 0.5
+ms_lower: 0.0
+ms_upper: 1.0
+init_depth: 6
+seed: 42
+
+# Logging
+wandb_project: SLIM-Classifier-LOOCV
+use_wandb: true

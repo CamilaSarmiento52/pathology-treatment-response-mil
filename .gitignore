@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.env
+venv/
+.venv/
+
+# HuggingFace token — never commit
+.hf_token
+
+# Model caches
+uni_cache/
+*.bin
+*.safetensors
+
+# Data and outputs
+*.h5
+*.pkl
+*.json
+Results/
+wandb/
+
+# OS
+.DS_Store

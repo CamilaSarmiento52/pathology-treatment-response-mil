@@ -1,0 +1,7 @@
+# Set paths before running (feature_path: file or directory of .h5).
+feature_path: "/path/to/your/features.h5"  # Set to your extracted features H5
+output_dir: "/path/to/your/mil_features"
+methods:
+  - mean
+  - max
+  - mean_max

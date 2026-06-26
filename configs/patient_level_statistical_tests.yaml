@@ -1,0 +1,8 @@
+# Set predictions_csv before running (patient_level_predictions.csv).
+predictions_csv: ""
+metrics_json: null
+output_dir: null
+n_bootstrap: 2000
+bootstrap_seed: 42
+n_permutations: 1000
+compare_with: null

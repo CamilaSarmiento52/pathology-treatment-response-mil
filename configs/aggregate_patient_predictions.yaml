@@ -1,0 +1,8 @@
+# Set input_dir before running.
+input_dir: ""
+output_dir: null
+patient_col: patient_id
+label_col: correct_label
+prob_col: prob_class_1
+threshold: 0.5
+threshold_method: fixed
