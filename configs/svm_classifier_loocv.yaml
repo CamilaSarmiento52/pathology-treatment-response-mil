@@ -1,16 +1,24 @@
-# Set h5_path to your feature file before running.
+# --- Required ---
+# Path to patient-level H5 feature file (output of mil_aggregation.py)
 h5_path: ""
-output_dir: Paper/svm_classifier_loocv_results
+# Directory where per-fold CSVs, metrics, and models will be saved
+output_dir: ""
+
+# --- Labels ---
 response_column: clinical_response
 label_mapping:
   responder: 0
   non-responder: 1
+
+# --- Hyperparameter search (inner LOOCV fold) ---
 param_grid:
-  svc__C: [0.01, 0.1, 1, 10]
+  svc__C: [0.01, 0.1, 1, 10, 100]
   svc__kernel: [linear]
   svc__class_weight: [balanced]
-inner_cv: 3
+inner_cv: 3           # folds for inner StratifiedGroupKFold
 skip_hp_tuning: false
 use_scale: true
-wandb_project: SVM-Classifier-LOOCV
-use_wandb: true
+
+# --- Experiment tracking (optional) ---
+use_wandb: false
+wandb_project: ""

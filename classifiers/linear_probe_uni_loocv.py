@@ -1,21 +1,21 @@
 import json
 import os
 import random
-import hashlib
 import sys
+import hashlib
 import pickle
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import h5py
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 from sklearn.model_selection import LeaveOneGroupOut
 from sklearn.metrics import (
     accuracy_score,
@@ -24,7 +24,7 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
- 
+
 try:
     from tqdm import tqdm
 except ImportError:
@@ -32,42 +32,52 @@ except ImportError:
     def tqdm(iterable, desc="", **kwargs):
         return iterable
 
+from uni.downstream.eval_patch_features.logistic_regression import (  # type: ignore[import-untyped]
+    LogisticRegression as _UNILogisticRegressionBase,
+)
+
 SEED = 42
 random.seed(SEED)
 np.random.seed(SEED)
 torch.manual_seed(SEED)
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
-
-torch.set_num_threads(4)
-print(f"Using {torch.get_num_threads()} threads")
-
-# ================================================================================================
-# MLP MODEL
-# ================================================================================================
+torch.cuda.manual_seed_all(SEED)
 
 
-class MLPClassifier(nn.Module):
-    """Two-layer MLP: input → Linear → SiLU → Dropout → output."""
+def _setup_balanced_weights(labels: torch.Tensor, device: torch.device) -> nn.CrossEntropyLoss:
+    """Compute balanced class weights. bincount[i]=count of class i; weight[i] for class i."""
+    labels_np = labels.cpu().numpy()
+    counts = np.bincount(labels_np)
+    n_samples = len(labels_np)
+    n_classes = len(counts)
+    weights = n_samples / (n_classes * np.maximum(counts, 1))
+    weight_tensor = torch.tensor(weights, dtype=torch.float32).to(device)
+    return nn.CrossEntropyLoss(weight=weight_tensor)
+
+
+class UNILogisticRegression(_UNILogisticRegressionBase):
+    """
+    UNI's LogisticRegression with class_weight='balanced' support.
+    Injects a weighted CrossEntropyLoss before calling UNI's fit.
+    """
 
     def __init__(
         self,
-        input_dim: int,
-        hidden_dim: int = 64,
-        num_classes: int = 2,
-        dropout: float = 0.1,
+        C: float = 1.0,
+        max_iter: int = 1000,
+        verbose: bool = False,
+        random_state: int = 42,
+        class_weight: Optional[str] = None,
+        **kwargs,
     ):
-        super().__init__()
-        self.fc1 = nn.Linear(input_dim, hidden_dim)
-        self.act = nn.SiLU()
-        self.dropout = nn.Dropout(dropout)
-        self.fc2 = nn.Linear(hidden_dim, num_classes)
+        self.class_weight = class_weight  # None or "balanced"
+        super().__init__(
+            C=C, max_iter=max_iter, verbose=verbose, random_state=random_state, **kwargs
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.fc1(x)
-        x = self.act(x)
-        x = self.dropout(x)
-        return self.fc2(x)
+    def fit(self, feats: torch.Tensor, labels: torch.Tensor) -> "UNILogisticRegression":
+        if self.class_weight == "balanced":
+            self.loss_func = _setup_balanced_weights(labels, self.device)
+        return super().fit(feats, labels)
 
 
 # ================================================================================================
@@ -78,26 +88,24 @@ class MLPClassifier(nn.Module):
 @dataclass
 class Config:
     h5_path: str = ""
-    output_dir: str = "Results/mlp_classifier_loocv_results"
+    output_dir: str = "Results/linear_probe_uni_results"
     experiment_name: str = ""
-    response_column: str = "clinical_response"
-    label_mapping: Dict[str, int] = field(default_factory=lambda: {"responder": 0, "non-responder": 1})
-    batch_size: int = 32
-    epochs: int = 20
-    lr: float = 0.0001
-    weight_decay: float = 1e-3
-    hidden_dim: int = 64
-    dropout: float = 0.1
-    wandb_project: str = "MLP-Classifier-LOOCV"
+    C: Optional[float] = None  # If None, use UNI formula: (feat_dim * num_classes) / 100
+    max_iter: int = 1000
+    wandb_project: str = "UNI-Linear-Probe-LOOCV"
     use_wandb: bool = True
+    response_column: str = "clinical_response"
+    label_mapping: Optional[Dict[str, int]] = None
 
     def __post_init__(self):
+        if self.label_mapping is None:
+            self.label_mapping = {"responder": 0, "non-responder": 1}
         if self.experiment_name:
             self.output_dir = os.path.join(self.output_dir, self.experiment_name)
 
 
 # ================================================================================================
-# METADATA LOADING
+# METADATA LOADING (simplified from uni_feature_classifier_cv)
 # ================================================================================================
 
 
@@ -160,7 +168,6 @@ def load_h5_data(
     with h5py.File(h5_path, "r") as f:
         features = np.array(f["features"][:], dtype=np.float32)
     metadata_df = load_metadata_with_caching(h5_path)
-
     if len(metadata_df) != features.shape[0]:
         raise ValueError(
             f"Metadata row count ({len(metadata_df)}) must match feature count ({features.shape[0]}). "
@@ -182,125 +189,6 @@ def get_patch_id(meta_row: pd.Series, idx: int) -> str:
     return comp if comp else f"sample_{idx}"
 
 
-def _compute_class_weights(labels: np.ndarray, device: torch.device) -> torch.Tensor:
-    """Balanced class weights: n_samples / (n_classes * count per class)."""
-    counts = np.bincount(labels)
-    n_samples = len(labels)
-    n_classes = len(counts)
-    weights = n_samples / (n_classes * np.maximum(counts, 1))
-    return torch.tensor(weights, dtype=torch.float32, device=device)
-
-
-# ================================================================================================
-# TRAINING
-# ================================================================================================
-
-
-def train_one_fold(
-    X_train: np.ndarray,
-    y_train: np.ndarray,
-    config: Config,
-    device: torch.device,
-    input_dim: int,
-    num_classes: int,
-    wandb_run=None,
-) -> MLPClassifier:
-    """Train MLP for config.epochs with AdamW + OneCycleLR. Returns final-epoch model."""
-    dataset = TensorDataset(
-        torch.from_numpy(X_train).float(),
-        torch.from_numpy(y_train).long(),
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        pin_memory=(device.type == "cuda"),
-    )
-
-    model = MLPClassifier(
-        input_dim=input_dim,
-        hidden_dim=config.hidden_dim,
-        num_classes=num_classes,
-        dropout=config.dropout,
-    ).to(device)
-
-    criterion = nn.CrossEntropyLoss(
-        weight=_compute_class_weights(y_train, device)
-    )
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=config.lr,
-        weight_decay=config.weight_decay,
-    )
-    steps_per_epoch = len(loader)
-    total_steps = config.epochs * steps_per_epoch
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=config.lr,
-        total_steps=total_steps,
-    )
-
-    model.train()
-    for epoch in range(config.epochs):
-        epoch_loss = 0.0
-        all_preds, all_labels, all_probs = [], [], []
-        for xb, yb in loader:
-            xb, yb = xb.to(device), yb.to(device)
-            optimizer.zero_grad()
-            logits = model(xb)
-            loss = criterion(logits, yb)
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
-            epoch_loss += loss.item()
-            with torch.no_grad():
-                probs = torch.softmax(logits, dim=1)
-                all_preds.append(torch.argmax(probs, dim=1).cpu().numpy())
-                all_labels.append(yb.cpu().numpy())
-                all_probs.append(probs[:, 1].cpu().numpy())
-        epoch_loss /= len(loader)
-        current_lr = scheduler.get_last_lr()[0]
-        if wandb_run is not None:
-            all_preds_np = np.concatenate(all_preds)
-            all_labels_np = np.concatenate(all_labels)
-            all_probs_np = np.concatenate(all_probs)
-            from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
-            epoch_acc = float(accuracy_score(all_labels_np, all_preds_np))
-            epoch_f1 = float(f1_score(all_labels_np, all_preds_np, zero_division=0))
-            epoch_prec = float(precision_score(all_labels_np, all_preds_np, zero_division=0))
-            epoch_rec = float(recall_score(all_labels_np, all_preds_np, zero_division=0))
-            epoch_auc = float(roc_auc_score(all_labels_np, all_probs_np)) if len(np.unique(all_labels_np)) >= 2 else None
-            log_dict = {
-                "train/loss": epoch_loss,
-                "train/lr": current_lr,
-                "train/accuracy": epoch_acc,
-                "train/f1": epoch_f1,
-                "train/precision": epoch_prec,
-                "train/recall": epoch_rec,
-                "epoch": epoch + 1,
-            }
-            if epoch_auc is not None:
-                log_dict["train/auc"] = epoch_auc
-            wandb_run.log(log_dict)
-
-    return model
-
-
-def predict_proba(model: MLPClassifier, X: np.ndarray, device: torch.device, batch_size: int = 64) -> np.ndarray:
-    """Predict class probabilities."""
-    model.eval()
-    probs_list = []
-    dataset = TensorDataset(torch.from_numpy(X).float())
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-    with torch.no_grad():
-        for (xb,) in loader:
-            xb = xb.to(device)
-            logits = model(xb)
-            probs = torch.softmax(logits, dim=1)
-            probs_list.append(probs.cpu().numpy())
-    return np.vstack(probs_list)
-
-
 # ================================================================================================
 # MAIN LOOCV LOOP
 # ================================================================================================
@@ -308,17 +196,13 @@ def predict_proba(model: MLPClassifier, X: np.ndarray, device: torch.device, bat
 
 def run_loocv(config: Config) -> None:
     print("=" * 80)
-    print("MLP Classifier - Leave-One-Patient-Out (LOOCV)")
+    print("UNI Linear Probe - Leave-One-Patient-Out (LOOCV)")
     print("=" * 80)
-    print("Two-layer MLP (SiLU, 50%% dropout), AdamW + OneCycleLR, 32 epochs, class-weighted CE")
+    print("Logistic regression: UNI (class_weight=balanced)")
     print(f"H5 path: {config.h5_path}")
     print(f"Output dir: {config.output_dir}")
-    print(f"Batch size: {config.batch_size}, epochs: {config.epochs}")
-    print("LOOCV split at patient level (no patch from same patient in train and test)")
+    print(f"C=(feat_dim*n_classes)/100 (UNI formula), max_iter={config.max_iter}, class_weight=balanced")
     print()
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
 
     os.makedirs(config.output_dir, exist_ok=True)
 
@@ -330,10 +214,8 @@ def run_loocv(config: Config) -> None:
     n_patients = len(unique_patients)
 
     print(f"Loaded {len(features)} patches from {n_patients} patients")
-    input_dim = features.shape[1]
-    print(f"Feature dim (input_dim): {input_dim}")
+    print(f"Feature dim: {features.shape[1]}")
     print(f"Label distribution: {dict(zip(*np.unique(labels, return_counts=True)))}")
-    num_classes = len(np.unique(labels))
     print()
 
     logo = LeaveOneGroupOut()
@@ -348,46 +230,65 @@ def run_loocv(config: Config) -> None:
         print(f"FOLD {fold_idx + 1}/{len(fold_splits)} - Held-out patient: {test_patient}")
         print("=" * 80)
 
-        X_train = features[train_idx].astype(np.float32)
-        y_train = labels[train_idx]
-        X_test = features[test_idx].astype(np.float32)
+        X_train = torch.from_numpy(features[train_idx]).float()
+        y_train = torch.from_numpy(labels[train_idx]).long()
+        X_test = torch.from_numpy(features[test_idx]).float()
         y_test = labels[test_idx]
 
         if len(np.unique(y_train)) < 2:
             print(f"  Skipping fold {fold_idx + 1}: train set has only one class")
+            # Skipped folds do not add to all_fold_results; global AUC is over non-skipped patients only
             continue
 
-        wandb_run = None
+        # C (cost) as per UNI linear_probe.py: cost = (feat_dim * num_classes) / 100
+        # https://github.com/mahmoodlab/UNI/blob/main/uni/downstream/eval_patch_features/linear_probe.py
+        if config.C is not None:
+            C = config.C
+        else:
+            num_classes_train = len(set(y_train.cpu().numpy()))
+            C = (X_train.shape[1] * num_classes_train) / 100
+
+        # Optional wandb (wrapped in try/except so offline/unauthenticated does not crash)
+        wandb_ok = False
         if config.use_wandb:
             try:
                 import wandb
-                wandb_run = wandb.init(
+                wandb.init(
                     project=config.wandb_project,
                     name=f"fold_{fold_idx + 1:02d}_patient_{test_patient}",
                     config={
                         "h5_path": config.h5_path,
+                        "C": C,
+                        "C_source": "UNI_formula" if config.C is None else "override",
+                        "max_iter": config.max_iter,
                         "fold_index": fold_idx + 1,
                         "held_out_patient": test_patient,
                         "seed": SEED,
-                        "epochs": config.epochs,
-                        "batch_size": config.batch_size,
-                        "lr": config.lr,
-                        "weight_decay": config.weight_decay,
-                        "hidden_dim": config.hidden_dim,
-                        "dropout": config.dropout,
+                        "class_weight": "balanced",
                     },
-                    tags=["MLP", "LOOCV"],
+                    tags=["linear_probe", "UNI", "LOOCV"],
                 )
-            except ImportError:
-                wandb_run = None
+                wandb_ok = True
+            except Exception:
+                pass
 
-        model = train_one_fold(
-            X_train, y_train, config, device, input_dim, num_classes, wandb_run=wandb_run
+        # Train UNI logistic regression (C from UNI formula)
+        clf = UNILogisticRegression(
+            C=C,
+            max_iter=config.max_iter,
+            verbose=False,
+            random_state=SEED,
+            class_weight="balanced",
         )
+        clf.fit(X_train, y_train)
 
-        probs = predict_proba(model, X_test, device, config.batch_size)
+        # Predict
+        with torch.no_grad():
+            probs = clf.predict_proba(X_test).cpu().numpy()
         preds = np.argmax(probs, axis=1)
 
+        # Build results DataFrame: patient_id, patch_id, correct_label, probability_of_label,
+        # prob_class_1 (for patch-level AUC), prediction
         rows = []
         for i, global_idx in enumerate(test_idx):
             meta_row = metadata_df.iloc[global_idx]
@@ -397,19 +298,22 @@ def run_loocv(config: Config) -> None:
             pred = int(preds[i])
             patch_id = get_patch_id(meta_row, global_idx)
             patient_id = str(meta_row["case_id"])
-            rows.append({
-                "patient_id": patient_id,
-                "patch_id": patch_id,
-                "correct_label": label,
-                "probability_of_label": prob_of_label,
-                "prob_class_1": prob_class_1,
-                "prediction": pred,
-            })
+            rows.append(
+                {
+                    "patient_id": patient_id,
+                    "patch_id": patch_id,
+                    "correct_label": label,
+                    "probability_of_label": prob_of_label,
+                    "prob_class_1": prob_class_1,
+                    "prediction": pred,
+                }
+            )
 
         results_df = pd.DataFrame(rows)
         results_df["fold_index"] = fold_idx + 1
         results_df["held_out_patient"] = test_patient
 
+        # Save test CSV
         csv_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}.csv"
         )
@@ -417,12 +321,14 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {csv_path}")
         all_fold_results.append(results_df)
 
-        probs_train = predict_proba(model, X_train, device, config.batch_size)
+        # Train predictions for per-fold train metrics and overfitting check
+        with torch.no_grad():
+            probs_train = clf.predict_proba(X_train).cpu().numpy()
         preds_train = np.argmax(probs_train, axis=1)
         train_rows = []
         for i, global_idx in enumerate(train_idx):
             meta_row = metadata_df.iloc[global_idx]
-            label = int(y_train[i])
+            label = int(y_train[i].item())
             prob_class_1 = float(probs_train[i, 1])
             pred = int(preds_train[i])
             patch_id = get_patch_id(meta_row, global_idx)
@@ -439,13 +345,15 @@ def run_loocv(config: Config) -> None:
         train_df.to_csv(train_csv_path, index=False)
         print(f"  Saved: {train_csv_path}")
 
-        acc_train = float(accuracy_score(y_train, preds_train))
-        f1_train = float(f1_score(y_train, preds_train, zero_division=0))
-        prec_train = float(precision_score(y_train, preds_train, zero_division=0))
-        rec_train = float(recall_score(y_train, preds_train, zero_division=0))
+        # Compute per-fold train metrics (AUC, F1, Precision, Recall, Accuracy)
+        y_train_np = y_train.cpu().numpy()
+        acc_train = float(accuracy_score(y_train_np, preds_train))
+        f1_train = float(f1_score(y_train_np, preds_train, zero_division=0))
+        prec_train = float(precision_score(y_train_np, preds_train, zero_division=0))
+        rec_train = float(recall_score(y_train_np, preds_train, zero_division=0))
         auc_train: Optional[float] = None
-        if len(np.unique(y_train)) >= 2:
-            auc_train = float(roc_auc_score(y_train, probs_train[:, 1]))
+        if len(np.unique(y_train_np)) >= 2:
+            auc_train = float(roc_auc_score(y_train_np, probs_train[:, 1]))
 
         fold_train_metrics = {
             "fold": fold_idx + 1,
@@ -465,6 +373,7 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {train_metrics_path}")
         all_fold_train_metrics.append(fold_train_metrics)
 
+        # Compute fold metrics (AUC undefined per fold: one patient = one class in LOOCV)
         acc = accuracy_score(y_test, preds)
         f1 = f1_score(y_test, preds, zero_division=0)
         prec = precision_score(y_test, preds, zero_division=0)
@@ -472,6 +381,7 @@ def run_loocv(config: Config) -> None:
 
         print(f"  Accuracy: {acc:.4f}, F1: {f1:.4f}")
 
+        # Save per-fold metrics (auc omitted: undefined per fold in LOOCV)
         fold_metrics = {
             "fold": fold_idx + 1,
             "held_out_patient": test_patient,
@@ -489,44 +399,41 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {metrics_path}")
         all_fold_metrics.append(fold_metrics)
 
+        # Save model
         model_path = os.path.join(
-            config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pt"
+            config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pkl"
         )
-        ckpt = {
-            "state_dict": model.state_dict(),
-            "input_dim": input_dim,
-            "hidden_dim": config.hidden_dim,
-            "num_classes": num_classes,
-            "dropout": config.dropout,
-        }
-        torch.save(ckpt, model_path)
+        with open(model_path, "wb") as f:
+            pickle.dump(clf, f, protocol=pickle.HIGHEST_PROTOCOL)
         print(f"  Saved: {model_path}")
 
-        if wandb_run is not None:
+        # Log to wandb (only if init succeeded)
+        if wandb_ok:
             try:
                 import wandb
-                wandb_run.log({
-                    "fold/accuracy": acc,
-                    "fold/f1": f1,
-                    "fold/precision": prec,
-                    "fold/recall": rec,
-                    "fold/accuracy_train": acc_train,
-                    "fold/f1_train": f1_train,
-                    "fold/precision_train": prec_train,
-                    "fold/recall_train": rec_train,
-                })
-                wandb_run.log({"predictions": wandb.Table(dataframe=results_df)})
-                wandb_run.summary.update({
-                    "accuracy": acc,
-                    "f1": f1,
-                    "precision": prec,
-                    "recall": rec,
-                    "predictions_file": csv_path,
-                })
-                wandb_run.finish()
-            except ImportError:
+                wandb.log(
+                    {
+                        "fold/accuracy": acc,
+                        "fold/f1": f1,
+                        "fold/precision": prec,
+                        "fold/recall": rec,
+                    }
+                )
+                wandb.log({"predictions": wandb.Table(dataframe=results_df)})
+                wandb.run.summary.update(
+                    {
+                        "accuracy": acc,
+                        "f1": f1,
+                        "precision": prec,
+                        "recall": rec,
+                        "predictions_file": csv_path,
+                    }
+                )
+                wandb.finish()
+            except Exception:
                 pass
 
+    # Save final metrics across all runs
     if all_fold_metrics:
         metrics_df = pd.DataFrame(all_fold_metrics)
         metrics_df.to_csv(
@@ -535,6 +442,8 @@ def run_loocv(config: Config) -> None:
         )
         print(f"\nSaved: {os.path.join(config.output_dir, 'per_fold_metrics.csv')}")
 
+        # Pool all held-out predictions; compute ALL final metrics from pooled data
+        # (AUC undefined per-fold in LOOCV; for consistency, acc/f1/prec/rec also pooled)
         all_results_df = pd.concat(all_fold_results, ignore_index=True)
         y_true = all_results_df["correct_label"].values
         y_pred = all_results_df["prediction"].values
@@ -547,18 +456,14 @@ def run_loocv(config: Config) -> None:
         auc_patch: Optional[float]
         if len(np.unique(y_true)) >= 2:
             auc_patch = float(roc_auc_score(y_true, all_results_df["prob_class_1"].values))
-            if auc_patch < 0.5:
-                print(
-                    f"\n  NOTE: AUC={auc_patch:.4f} < 0.5. The model's P(non-responder) scores "
-                    "are higher for actual responders than non-responders."
-                )
         else:
-            auc_patch = None
+            auc_patch = None  # undefined when only one class
 
         all_results_path = os.path.join(config.output_dir, "all_results.csv")
         all_results_df.to_csv(all_results_path, index=False)
         print(f"Saved: {all_results_path}")
 
+        # Save pooled test metrics (all held-out patients at patch level)
         overall_test_pooled = {
             "accuracy": round(acc_pooled, 6),
             "f1": round(f1_pooled, 6),
@@ -574,6 +479,7 @@ def run_loocv(config: Config) -> None:
             json.dump(overall_test_pooled, f, indent=2)
         print(f"Saved: {overall_test_pooled_path}")
 
+        # Overall train metrics (mean and std across folds)
         if all_fold_train_metrics:
             train_metrics_df = pd.DataFrame(all_fold_train_metrics)
             train_numeric = ["accuracy", "f1", "precision", "recall"]
@@ -582,6 +488,7 @@ def run_loocv(config: Config) -> None:
             train_mean = {k: round(v, 6) for k, v in train_mean.items()}
             train_std = {k: round(v, 6) for k, v in train_std.items()}
 
+            # AUC: mean/std only over folds where AUC is defined
             auc_vals = [m["auc"] for m in all_fold_train_metrics if m["auc"] is not None]
             if auc_vals:
                 auc_mean = round(float(np.mean(auc_vals)), 6)
@@ -602,6 +509,7 @@ def run_loocv(config: Config) -> None:
                 json.dump(overall_train, f, indent=2)
             print(f"Saved: {overall_train_path}")
 
+        # summary: all metrics from pooled held-out predictions (no std for single pooled computation)
         numeric_cols = ["accuracy", "f1", "precision", "recall", "auc_patch"]
         summary = {
             "mean": {
@@ -614,6 +522,7 @@ def run_loocv(config: Config) -> None:
             "std": {m: 0.0 for m in numeric_cols},
         }
 
+        # per_fold_summary: mean ± std of per-fold patch metrics (for reference)
         per_fold_numeric = ["accuracy", "f1", "precision", "recall"]
         per_fold_summary = {
             "mean": metrics_df[per_fold_numeric].mean().to_dict(),
@@ -662,6 +571,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "mlp_classifier_loocv.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "linear_probe_uni_loocv.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

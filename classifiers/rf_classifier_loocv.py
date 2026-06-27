@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import h5py
 import numpy as np
@@ -604,6 +605,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "rf_classifier_loocv.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "rf_classifier_loocv.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

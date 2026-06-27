@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import numpy as np
 import pandas as pd
@@ -569,6 +570,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "aggregate_patient_predictions.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "aggregate_patient_predictions.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

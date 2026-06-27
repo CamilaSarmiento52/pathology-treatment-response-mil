@@ -1,12 +1,12 @@
 import os
-import gc
 import json
 import h5py
 import sys
 import logging
 from pathlib import Path
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, asdict
 
@@ -17,7 +17,9 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 import torchvision.transforms as transforms
 from PIL import Image
+import torchvision.transforms.functional as TF
 
+# Optional imports
 try:
     from rich.progress import track
     HAS_RICH = True
@@ -34,15 +36,14 @@ try:
     import timm
 except ImportError as e:
     raise ImportError(
-        "timm is required. Install with: pip install timm"
+        "timm>=1.0.3 is required. Install with: pip install timm>=1.0.3"
     ) from e
 
 try:
-    from huggingface_hub import login, hf_hub_download
+    from huggingface_hub import login
 except ImportError as e:
     raise ImportError(
-        "huggingface_hub is required for model download. "
-        "Install with: pip install huggingface_hub"
+        "huggingface_hub is required for model auth. Install with: pip install huggingface_hub"
     ) from e
 
 if "HF_TOKEN" not in os.environ:
@@ -79,18 +80,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Config:
-    """Configuration for UNI feature extraction."""
+    """Configuration for Prov-GigaPath feature extraction."""
 
     # Paths
     metadata_path: str = "/path/to/your/patches/metadata.json"  # <-- set via YAML config
-    output_dir: str = "extracted_features_uni"
+    output_dir: str = "extracted_features_gigapath"
 
     # Model
-    model_repo: str = "MahmoodLab/uni"
-    feature_dim: int = 1024
+    model_name: str = "hf_hub:prov-gigapath/prov-gigapath"
+    feature_dim: int = 1536
     batch_size: int = 32
     num_workers: int = 4
-    cache_dir: str = "./uni_cache"
 
     # Data filtering
     csv_path: Optional[str] = None
@@ -99,8 +99,8 @@ class Config:
     case_ids: Optional[List[str]] = None
     max_samples: Optional[int] = None
 
-    # Storage
-    experiment_name: str = "uni_extraction_256_False_HE_resize_UNI"
+    # Storage (features saved to HDF5 .h5 files)
+    experiment_name: str = "prov_gigapath_extraction_256_False_resize_crop"
 
     # Device
     device: str = "auto"
@@ -150,17 +150,16 @@ class Config:
 
 
 # ================================================================================================
-# TRANSFORMS (UNI standard — https://github.com/mahmoodlab/UNI)
+# TRANSFORMS (Prov-GigaPath standard)
 # ================================================================================================
 
 
-def get_uni_transforms() -> transforms.Compose:
+def get_prov_gigapath_transforms() -> transforms.Compose:
     """
-    UNI standard preprocessing: Resize(224) -> CenterCrop(224) -> ToTensor -> Normalize.
-    Uses ImageNet statistics as specified in the official UNI repository.
+    Prov-GigaPath standard preprocessing: Resize(256) -> CenterCrop(224) -> ToTensor -> Normalize.
     """
     return transforms.Compose([
-        transforms.Resize(224, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.Resize(256, interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.CenterCrop(224),
         transforms.ToTensor(),
         transforms.Normalize(
@@ -175,50 +174,36 @@ def get_uni_transforms() -> transforms.Compose:
 # ================================================================================================
 
 
-class UNITileEncoder(nn.Module):
+class ProvGigaPathTileEncoder(nn.Module):
     """
-    UNI tile encoder for 1024-dim patch embeddings.
-    Downloads weights from HuggingFace and builds a ViT-L/16 via timm.
+    Prov-GigaPath tile encoder for 1536-dim patch embeddings.
+    Uses timm to load the model; the default forward() returns embeddings directly
+    (foundation model, not a classifier with logits).
     """
 
     def __init__(
         self,
-        model_repo: str = "MahmoodLab/uni",
-        feature_dim: int = 1024,
-        cache_dir: str = "./uni_cache",
+        model_name: str = "hf_hub:prov-gigapath/prov-gigapath",
+        feature_dim: int = 1536,
     ):
         super().__init__()
         self.feature_dim = feature_dim
-        logger.info(f"Loading UNI model from: {model_repo}")
-        self.model = self._load_model(model_repo, cache_dir)
+        logger.info(f"Loading Prov-GigaPath from: {model_name}")
+        self.model = self._load_model(model_name)
         for p in self.model.parameters():
             p.requires_grad = False
         self.eval()
-        logger.info("UNI tile encoder loaded and frozen")
+        logger.info("Prov-GigaPath tile encoder loaded and frozen")
 
-    def _load_model(self, model_repo: str, cache_dir: str):
+    def _load_model(self, model_name: str):
         login(token=os.environ["HF_TOKEN"])
-
-        os.makedirs(cache_dir, exist_ok=True)
-        model_file = hf_hub_download(
-            repo_id=model_repo,
-            filename="pytorch_model.bin",
-            cache_dir=cache_dir,
-        )
-
-        model = timm.create_model(
-            "vit_large_patch16_224",
-            pretrained=False,
-            num_classes=0,
-            global_pool="token",
-            img_size=224,
-            init_values=1e-5,
-        )
-
-        state_dict = torch.load(model_file, map_location="cpu", weights_only=True)
-        model.load_state_dict(state_dict, strict=True)
-        logger.info("UNI weights loaded successfully")
-        return model
+        try:
+            return timm.create_model(model_name, pretrained=True)
+        except Exception as e:
+            logger.error(f"Model load failed: {e}")
+            raise RuntimeError(
+                "Failed to load Prov-GigaPath. Ensure timm>=1.0.3 and HF_TOKEN is set."
+            ) from e
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
@@ -257,18 +242,12 @@ def _flatten_metadata(raw: Dict) -> Dict[str, Dict]:
                     "frame_key": frame_key,
                     "patch_key": patch_key,
                     "stain": case_data.get("stain", "H&E"),
-                    "clinical_response": case_data.get(
-                        "clinical_response", "unknown"
-                    ),
+                    "clinical_response": case_data.get("clinical_response", "unknown"),
                 }
     return flattened
 
 
-def _find_csv(
-    csv_path: Optional[str],
-    script_dir: Path,
-    metadata_dir: Optional[Path] = None,
-) -> Optional[str]:
+def _find_csv(csv_path: Optional[str], script_dir: Path, metadata_dir: Optional[Path] = None) -> Optional[str]:
     if not csv_path:
         return None
     candidates = [
@@ -284,12 +263,12 @@ def _find_csv(
     return None
 
 
-class UNIDataset(Dataset):
+class ProvGigaPathDataset(Dataset):
     """Dataset for patches from hierarchical metadata JSON."""
 
     def __init__(self, config: Config):
         self.config = config
-        self.transform = get_uni_transforms()
+        self.transform = get_prov_gigapath_transforms()
         script_dir = Path(__file__).resolve().parent
         self.dataset_dir = Path(config.metadata_path).parent
 
@@ -304,10 +283,7 @@ class UNIDataset(Dataset):
 
         self.metadata = _flatten_metadata(self.raw_metadata)
         self._filter_data()
-        logger.info(
-            f"Dataset: {len(self.indices)} patches from "
-            f"{len(self.raw_metadata)} cases"
-        )
+        logger.info(f"Dataset: {len(self.indices)} patches from {len(self.raw_metadata)} cases")
 
     def _filter_data(self):
         self.indices = list(self.metadata.keys())
@@ -315,15 +291,12 @@ class UNIDataset(Dataset):
         if self.csv_data is not None and "case_id" in self.csv_data.columns:
             if "stain" in self.csv_data.columns:
                 valid = set(
-                    self.csv_data[
-                        self.csv_data["stain"] == self.config.stain
-                    ]["case_id"].astype(str)
+                    self.csv_data[self.csv_data["stain"] == self.config.stain]["case_id"].astype(str)
                 )
             else:
                 valid = set(self.csv_data["case_id"].astype(str))
             self.indices = [
-                i
-                for i in self.indices
+                i for i in self.indices
                 if str(self.metadata[i].get("case_id")) in valid
             ]
             logger.info(f"After CSV filter: {len(self.indices)} patches")
@@ -331,8 +304,7 @@ class UNIDataset(Dataset):
         if self.config.case_ids is not None:
             case_ids_str = [str(c) for c in self.config.case_ids]
             self.indices = [
-                i
-                for i in self.indices
+                i for i in self.indices
                 if self.metadata[i].get("case_id") in case_ids_str
             ]
             logger.info(f"After case ID filter: {len(self.indices)} patches")
@@ -415,32 +387,27 @@ class FeatureStorage:
         return path
 
 
+
 # ================================================================================================
 # PIPELINE
 # ================================================================================================
 
 
-class UNIExtractionPipeline:
-    """End-to-end UNI feature extraction pipeline with incremental HDF5 writing."""
+class ProvGigaPathExtractionPipeline:
+    """End-to-end Prov-GigaPath feature extraction pipeline."""
 
     def __init__(self, config: Config):
         self.config = config
         self.device = torch.device(config.device)
 
         logger.info(f"Initializing on {self.device}")
-        self.model = UNITileEncoder(
-            model_repo=config.model_repo,
+        self.model = ProvGigaPathTileEncoder(
+            model_name=config.model_name,
             feature_dim=config.feature_dim,
-            cache_dir=config.cache_dir,
         ).to(self.device)
 
         self.storage = FeatureStorage(config.output_dir)
         self.use_autocast = config.use_mixed_precision and self.device.type == "cuda"
-
-    def _cleanup_memory(self):
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-        gc.collect()
 
     def extract_features(self) -> Tuple[np.ndarray, List[Dict]]:
         def collate_fn(batch):
@@ -448,9 +415,8 @@ class UNIExtractionPipeline:
             metas = [b[1] for b in batch]
             return imgs, metas
 
-        dataset = UNIDataset(self.config)
-        num_samples = len(dataset)
-        if num_samples == 0:
+        dataset = ProvGigaPathDataset(self.config)
+        if len(dataset) == 0:
             logger.warning("No samples after filtering")
             return np.empty((0, self.config.feature_dim), dtype=np.float32), []
 
@@ -463,69 +429,28 @@ class UNIExtractionPipeline:
             collate_fn=collate_fn,
         )
 
-        temp_h5_path = os.path.join(self.config.output_dir, "_temp_features.h5")
-        if os.path.exists(temp_h5_path):
-            os.remove(temp_h5_path)
+        all_features = []
+        all_metadata = []
+        iterator = track(loader, description="Extracting") if HAS_RICH else loader
 
-        logger.info(
-            f"Extracting features from {num_samples} patches "
-            f"(incremental HDF5 at {temp_h5_path})"
-        )
-
-        all_metadata: List[Dict] = []
-        h5_file = h5py.File(temp_h5_path, "w")
-        features_ds = None
-
-        try:
-            iterator = (
-                track(loader, description="Extracting features")
-                if HAS_RICH
-                else loader
-            )
-            write_idx = 0
-
-            with torch.no_grad():
-                for imgs, metas in iterator:
-                    imgs = imgs.to(self.device)
-                    if self.use_autocast:
-                        with torch.cuda.amp.autocast():
-                            feats = self.model(imgs)
-                    else:
+        with torch.no_grad():
+            for imgs, metas in iterator:
+                imgs = imgs.to(self.device)
+                if self.use_autocast:
+                    with torch.cuda.amp.autocast():
                         feats = self.model(imgs)
+                else:
+                    feats = self.model(imgs)
+                all_features.append(feats.cpu().float().numpy())
+                all_metadata.extend(metas)
 
-                    feats_np = feats.cpu().float().numpy()
-
-                    if features_ds is None:
-                        feat_dim = feats_np.shape[1]
-                        features_ds = h5_file.create_dataset(
-                            "features",
-                            shape=(num_samples, feat_dim),
-                            dtype=np.float32,
-                        )
-                        logger.info(
-                            f"HDF5 dataset allocated: ({num_samples}, {feat_dim})"
-                        )
-
-                    end_idx = write_idx + feats_np.shape[0]
-                    features_ds[write_idx:end_idx] = feats_np
-                    write_idx = end_idx
-
-                    all_metadata.extend(metas)
-                    del feats, feats_np, imgs
-                    self._cleanup_memory()
-
-            features = features_ds[:]
-        finally:
-            h5_file.close()
-            if os.path.exists(temp_h5_path):
-                os.remove(temp_h5_path)
-
+        features = np.concatenate(all_features, axis=0)
         logger.info(f"Extracted features shape: {features.shape}")
         return features, all_metadata
 
     def run(self) -> str:
         logger.info("=" * 60)
-        logger.info("UNI FEATURE EXTRACTION")
+        logger.info("PROV-GIGAPATH FEATURE EXTRACTION")
         logger.info(f"Experiment: {self.config.experiment_name}")
         logger.info("=" * 60)
 
@@ -580,13 +505,13 @@ def main(cfg: Config) -> None:
     for k, v in cfg.to_dict().items():
         logger.info(f"  {k}: {v}")
 
-    pipeline = UNIExtractionPipeline(cfg)
+    pipeline = ProvGigaPathExtractionPipeline(cfg)
     output_path = pipeline.run()
     logger.info(f"Features saved to: {output_path}")
 
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "extract_uni_features.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "extract_prov_gigapath_features.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

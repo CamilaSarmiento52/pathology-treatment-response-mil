@@ -1,10 +1,13 @@
-# Set h5_path to your feature file before running.
-h5_path: "/path/to/your/features.h5"  # Set to your MIL-aggregated or slide-level H5
-output_dir: Results/results_slide
-experiment_name: linear_probe_slide_512_no3364
-wandb_project: Slide-Linear-Probe-LOOCV_no3364-512
-use_wandb: true
+# --- Required ---
+h5_path: ""
+output_dir: ""
+
+# --- Labels ---
 response_column: clinical_response
 label_mapping:
   responder: 0
   non-responder: 1
+
+# --- Experiment tracking (optional) ---
+use_wandb: false
+wandb_project: ""

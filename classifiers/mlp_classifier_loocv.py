@@ -1,26 +1,23 @@
 import json
 import os
 import random
-import sys
 import hashlib
+import sys
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import h5py
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import (
-    LeaveOneGroupOut,
-    RandomizedSearchCV,
-    StratifiedGroupKFold,
-)
-
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.model_selection import LeaveOneGroupOut
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -28,7 +25,6 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from xgboost import XGBClassifier
  
 try:
     from tqdm import tqdm
@@ -40,23 +36,39 @@ except ImportError:
 SEED = 42
 random.seed(SEED)
 np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
 
+torch.set_num_threads(4)
+print(f"Using {torch.get_num_threads()} threads")
 
 # ================================================================================================
-# DEFAULT HYPERPARAMETER GRID
+# MLP MODEL
 # ================================================================================================
 
 
-DEFAULT_PARAM_GRID = {
-    "xgb__n_estimators": [50],
-    "xgb__max_depth": [1],
-    "xgb__learning_rate": [0.1],
-    "xgb__subsample": [0.8],
-    "xgb__colsample_bytree": [0.8],
-    "xgb__min_child_weight": [1],
-    "xgb__reg_lambda": [5.0, 10.0],
-    "xgb__reg_alpha": [0.1, 1.0],
-}
+class MLPClassifier(nn.Module):
+    """Two-layer MLP: input → Linear → SiLU → Dropout → output."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        hidden_dim: int = 64,
+        num_classes: int = 2,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
+        self.act = nn.SiLU()
+        self.dropout = nn.Dropout(dropout)
+        self.fc2 = nn.Linear(hidden_dim, num_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.fc1(x)
+        x = self.act(x)
+        x = self.dropout(x)
+        return self.fc2(x)
 
 
 # ================================================================================================
@@ -67,15 +79,17 @@ DEFAULT_PARAM_GRID = {
 @dataclass
 class Config:
     h5_path: str = ""
-    output_dir: str = "Results/xgb_classifier_loocv_results"
+    output_dir: str = "Results/mlp_classifier_loocv_results"
     experiment_name: str = ""
     response_column: str = "clinical_response"
     label_mapping: Dict[str, int] = field(default_factory=lambda: {"responder": 0, "non-responder": 1})
-    param_grid: Dict[str, List[Any]] = field(default_factory=lambda: dict(DEFAULT_PARAM_GRID))
-    inner_cv: int = 3
-    n_iter: int = 10
-    use_scale: bool = True
-    wandb_project: str = "XGBoost-Classifier-LOOCV"
+    batch_size: int = 32
+    epochs: int = 20
+    lr: float = 0.0001
+    weight_decay: float = 1e-3
+    hidden_dim: int = 64
+    dropout: float = 0.1
+    wandb_project: str = "MLP-Classifier-LOOCV"
     use_wandb: bool = True
 
     def __post_init__(self):
@@ -169,6 +183,125 @@ def get_patch_id(meta_row: pd.Series, idx: int) -> str:
     return comp if comp else f"sample_{idx}"
 
 
+def _compute_class_weights(labels: np.ndarray, device: torch.device) -> torch.Tensor:
+    """Balanced class weights: n_samples / (n_classes * count per class)."""
+    counts = np.bincount(labels)
+    n_samples = len(labels)
+    n_classes = len(counts)
+    weights = n_samples / (n_classes * np.maximum(counts, 1))
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+# ================================================================================================
+# TRAINING
+# ================================================================================================
+
+
+def train_one_fold(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    config: Config,
+    device: torch.device,
+    input_dim: int,
+    num_classes: int,
+    wandb_run=None,
+) -> MLPClassifier:
+    """Train MLP for config.epochs with AdamW + OneCycleLR. Returns final-epoch model."""
+    dataset = TensorDataset(
+        torch.from_numpy(X_train).float(),
+        torch.from_numpy(y_train).long(),
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=config.batch_size,
+        shuffle=True,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    model = MLPClassifier(
+        input_dim=input_dim,
+        hidden_dim=config.hidden_dim,
+        num_classes=num_classes,
+        dropout=config.dropout,
+    ).to(device)
+
+    criterion = nn.CrossEntropyLoss(
+        weight=_compute_class_weights(y_train, device)
+    )
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.lr,
+        weight_decay=config.weight_decay,
+    )
+    steps_per_epoch = len(loader)
+    total_steps = config.epochs * steps_per_epoch
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=config.lr,
+        total_steps=total_steps,
+    )
+
+    model.train()
+    for epoch in range(config.epochs):
+        epoch_loss = 0.0
+        all_preds, all_labels, all_probs = [], [], []
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+            epoch_loss += loss.item()
+            with torch.no_grad():
+                probs = torch.softmax(logits, dim=1)
+                all_preds.append(torch.argmax(probs, dim=1).cpu().numpy())
+                all_labels.append(yb.cpu().numpy())
+                all_probs.append(probs[:, 1].cpu().numpy())
+        epoch_loss /= len(loader)
+        current_lr = scheduler.get_last_lr()[0]
+        if wandb_run is not None:
+            all_preds_np = np.concatenate(all_preds)
+            all_labels_np = np.concatenate(all_labels)
+            all_probs_np = np.concatenate(all_probs)
+            from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+            epoch_acc = float(accuracy_score(all_labels_np, all_preds_np))
+            epoch_f1 = float(f1_score(all_labels_np, all_preds_np, zero_division=0))
+            epoch_prec = float(precision_score(all_labels_np, all_preds_np, zero_division=0))
+            epoch_rec = float(recall_score(all_labels_np, all_preds_np, zero_division=0))
+            epoch_auc = float(roc_auc_score(all_labels_np, all_probs_np)) if len(np.unique(all_labels_np)) >= 2 else None
+            log_dict = {
+                "train/loss": epoch_loss,
+                "train/lr": current_lr,
+                "train/accuracy": epoch_acc,
+                "train/f1": epoch_f1,
+                "train/precision": epoch_prec,
+                "train/recall": epoch_rec,
+                "epoch": epoch + 1,
+            }
+            if epoch_auc is not None:
+                log_dict["train/auc"] = epoch_auc
+            wandb_run.log(log_dict)
+
+    return model
+
+
+def predict_proba(model: MLPClassifier, X: np.ndarray, device: torch.device, batch_size: int = 64) -> np.ndarray:
+    """Predict class probabilities."""
+    model.eval()
+    probs_list = []
+    dataset = TensorDataset(torch.from_numpy(X).float())
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    with torch.no_grad():
+        for (xb,) in loader:
+            xb = xb.to(device)
+            logits = model(xb)
+            probs = torch.softmax(logits, dim=1)
+            probs_list.append(probs.cpu().numpy())
+    return np.vstack(probs_list)
+
+
 # ================================================================================================
 # MAIN LOOCV LOOP
 # ================================================================================================
@@ -176,13 +309,17 @@ def get_patch_id(meta_row: pd.Series, idx: int) -> str:
 
 def run_loocv(config: Config) -> None:
     print("=" * 80)
-    print("XGBoost Classifier - Leave-One-Patient-Out (LOOCV)")
+    print("MLP Classifier - Leave-One-Patient-Out (LOOCV)")
     print("=" * 80)
-    print("XGBClassifier with RandomizedSearchCV")
+    print("Two-layer MLP (SiLU, 50%% dropout), AdamW + OneCycleLR, 32 epochs, class-weighted CE")
     print(f"H5 path: {config.h5_path}")
     print(f"Output dir: {config.output_dir}")
-    print(f"Inner CV folds: {config.inner_cv}, n_iter: {config.n_iter}, StandardScaler: {config.use_scale}")
+    print(f"Batch size: {config.batch_size}, epochs: {config.epochs}")
+    print("LOOCV split at patient level (no patch from same patient in train and test)")
     print()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
 
     os.makedirs(config.output_dir, exist_ok=True)
 
@@ -194,43 +331,10 @@ def run_loocv(config: Config) -> None:
     n_patients = len(unique_patients)
 
     print(f"Loaded {len(features)} patches from {n_patients} patients")
-    print(f"Feature dim: {features.shape[1]}")
+    input_dim = features.shape[1]
+    print(f"Feature dim (input_dim): {input_dim}")
     print(f"Label distribution: {dict(zip(*np.unique(labels, return_counts=True)))}")
-    print()
-
-    # --- DIAGNOSTIC: Cause 1 – Check if any case_id has multiple labels ---
-    patient_label_df = metadata_df[["case_id", "label"]].drop_duplicates()
-    multi_label_patients = patient_label_df.groupby("case_id").filter(lambda g: g["label"].nunique() > 1)
-    if len(multi_label_patients) > 0:
-        print("WARNING: The following patients have MULTIPLE labels (breaks StratifiedGroupKFold):")
-        for pid, grp in multi_label_patients.groupby("case_id"):
-            print(f"  case_id={pid} -> labels: {sorted(grp['label'].unique().tolist())}")
-        print()
-    else:
-        print("CHECK 1 PASSED: Every case_id maps to exactly one label.")
-
-    # --- DIAGNOSTIC: Cause 2 – Verify groups alignment ---
-    mismatches = []
-    for i in range(min(len(groups), len(metadata_df))):
-        meta_case = str(metadata_df.iloc[i]["case_id"])
-        if groups[i] != meta_case:
-            mismatches.append((i, groups[i], meta_case))
-    if mismatches:
-        print(f"WARNING: groups array mismatches metadata in {len(mismatches)} rows. First 5:")
-        for idx, g, m in mismatches[:5]:
-            print(f"  row {idx}: groups='{g}', metadata case_id='{m}'")
-        print()
-    else:
-        print("CHECK 2 PASSED: groups array matches metadata case_id for all rows.")
-
-    # --- DIAGNOSTIC: Per-patient label summary ---
-    print("\nPer-patient label summary:")
-    for pid in sorted(unique_patients):
-        mask = groups == pid
-        plabels = labels[mask]
-        unique_l, counts_l = np.unique(plabels, return_counts=True)
-        label_str = ", ".join(f"class {cls}: {cnt}" for cls, cnt in zip(unique_l, counts_l))
-        print(f"  {pid}: {label_str} ({plabels.shape[0]} patches)")
+    num_classes = len(np.unique(labels))
     print()
 
     logo = LeaveOneGroupOut()
@@ -245,102 +349,68 @@ def run_loocv(config: Config) -> None:
         print(f"FOLD {fold_idx + 1}/{len(fold_splits)} - Held-out patient: {test_patient}")
         print("=" * 80)
 
-        X_train = features[train_idx].astype(np.float64)
+        X_train = features[train_idx].astype(np.float32)
         y_train = labels[train_idx]
-        X_test = features[test_idx].astype(np.float64)
+        X_test = features[test_idx].astype(np.float32)
         y_test = labels[test_idx]
 
-        # Class weighting for imbalanced responder/non-responder (rectal cancer cohorts)
-        n_neg = np.sum(y_train == 0)
-        n_pos = np.sum(y_train == 1)
-        scale_pos_weight = n_neg / n_pos if n_pos > 0 else 1.0
-        print(f"  Class balance: n_neg={n_neg}, n_pos={n_pos} -> scale_pos_weight={scale_pos_weight:.2f}")
+        if len(np.unique(y_train)) < 2:
+            print(f"  Skipping fold {fold_idx + 1}: train set has only one class")
+            continue
 
-        # Pipeline: scaler fit per inner fold to avoid data leakage in RandomizedSearchCV 
-        preprocess = StandardScaler() if config.use_scale else "passthrough"
-        pipe = Pipeline([
-            ("scaler", preprocess),
-            (
-                "xgb",
-                XGBClassifier(
-                    verbosity=0,
-                    random_state=SEED,
-                    eval_metric="logloss",
-                    scale_pos_weight=scale_pos_weight,
-                    nthread=1,
-                ),
-            ),
-        ])
-        # Inner CV respects patient groupings to avoid patient-level leakage
-        groups_train = groups[train_idx]
-        cv_inner = StratifiedGroupKFold(
-            n_splits=config.inner_cv, shuffle=True, random_state=SEED
+        wandb_run = None
+        if config.use_wandb:
+            try:
+                import wandb
+                wandb_run = wandb.init(
+                    project=config.wandb_project,
+                    name=f"fold_{fold_idx + 1:02d}_patient_{test_patient}",
+                    config={
+                        "h5_path": config.h5_path,
+                        "fold_index": fold_idx + 1,
+                        "held_out_patient": test_patient,
+                        "seed": SEED,
+                        "epochs": config.epochs,
+                        "batch_size": config.batch_size,
+                        "lr": config.lr,
+                        "weight_decay": config.weight_decay,
+                        "hidden_dim": config.hidden_dim,
+                        "dropout": config.dropout,
+                    },
+                    tags=["MLP", "LOOCV"],
+                )
+            except ImportError:
+                wandb_run = None
+
+        model = train_one_fold(
+            X_train, y_train, config, device, input_dim, num_classes, wandb_run=wandb_run
         )
-        # --- DIAGNOSTIC: Cause 3 – Inner fold class distribution ---
-        print("  Inner CV splits (validation set):")
-        for inner_fold, (inner_train_idx, inner_val_idx) in enumerate(
-            cv_inner.split(X_train, y_train, groups=groups_train)
-        ):
-            val_patients = np.unique(groups_train[inner_val_idx])
-            val_labels = y_train[inner_val_idx]
-            n_class0 = int((val_labels == 0).sum())
-            n_class1 = int((val_labels == 1).sum())
-            train_labels_inner = y_train[inner_train_idx]
-            n_train0 = int((train_labels_inner == 0).sum())
-            n_train1 = int((train_labels_inner == 1).sum())
-            single_class_flag = " *** SINGLE CLASS ***" if n_class0 == 0 or n_class1 == 0 else ""
-            print(
-                f"    Inner fold {inner_fold + 1}: "
-                f"val_patients={val_patients.tolist()}, "
-                f"val(class0={n_class0}, class1={n_class1}), "
-                f"train(class0={n_train0}, class1={n_train1})"
-                f"{single_class_flag}"
-            )
-        grid = RandomizedSearchCV(
-            pipe,
-            param_distributions=config.param_grid,
-            n_iter=config.n_iter,
-            cv=cv_inner,
-            scoring="roc_auc",
-            n_jobs=30,
-            refit=True,
-            random_state=SEED,
-            error_score=np.nan,
-        )
-        grid.fit(X_train, y_train, groups=groups_train)  # groups avoid patient leakage in inner CV
-        pipeline = grid.best_estimator_
-        best_params = dict(grid.best_params_)
 
-        # Predict (pipeline applies scaler then XGBoost)
-        probs = pipeline.predict_proba(X_test)
-        preds = pipeline.predict(X_test)
+        probs = predict_proba(model, X_test, device, config.batch_size)
+        preds = np.argmax(probs, axis=1)
 
-        # Build results DataFrame: patient_id, patch_id, correct_label, probability_of_label
         rows = []
         for i, global_idx in enumerate(test_idx):
             meta_row = metadata_df.iloc[global_idx]
             label = int(y_test[i])
             prob_of_label = float(probs[i, label])
-            prob_class_1 = float(probs[i, 1])  # P(non-responder)
+            prob_class_1 = float(probs[i, 1])
             pred = int(preds[i])
             patch_id = get_patch_id(meta_row, global_idx)
             patient_id = str(meta_row["case_id"])
-            rows.append(
-                {
-                    "patient_id": patient_id,
-                    "patch_id": patch_id,
-                    "correct_label": label,
-                    "probability_of_label": prob_of_label,
-                    "prob_class_1": prob_class_1,
-                    "prediction": pred,
-                }
-            )
+            rows.append({
+                "patient_id": patient_id,
+                "patch_id": patch_id,
+                "correct_label": label,
+                "probability_of_label": prob_of_label,
+                "prob_class_1": prob_class_1,
+                "prediction": pred,
+            })
 
         results_df = pd.DataFrame(rows)
         results_df["fold_index"] = fold_idx + 1
         results_df["held_out_patient"] = test_patient
 
-        # Save test CSV
         csv_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}.csv"
         )
@@ -348,9 +418,8 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {csv_path}")
         all_fold_results.append(results_df)
 
-        # Train predictions for per-fold train metrics and overfitting check
-        probs_train = pipeline.predict_proba(X_train)
-        preds_train = pipeline.predict(X_train)
+        probs_train = predict_proba(model, X_train, device, config.batch_size)
+        preds_train = np.argmax(probs_train, axis=1)
         train_rows = []
         for i, global_idx in enumerate(train_idx):
             meta_row = metadata_df.iloc[global_idx]
@@ -371,7 +440,6 @@ def run_loocv(config: Config) -> None:
         train_df.to_csv(train_csv_path, index=False)
         print(f"  Saved: {train_csv_path}")
 
-        # Compute per-fold train metrics (AUC, F1, Precision, Recall, Accuracy)
         acc_train = float(accuracy_score(y_train, preds_train))
         f1_train = float(f1_score(y_train, preds_train, zero_division=0))
         prec_train = float(precision_score(y_train, preds_train, zero_division=0))
@@ -398,16 +466,13 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {train_metrics_path}")
         all_fold_train_metrics.append(fold_train_metrics)
 
-        # Compute fold metrics (AUC undefined per fold: one patient = one class in LOOCV)
         acc = accuracy_score(y_test, preds)
         f1 = f1_score(y_test, preds, zero_division=0)
         prec = precision_score(y_test, preds, zero_division=0)
         rec = recall_score(y_test, preds, zero_division=0)
 
         print(f"  Accuracy: {acc:.4f}, F1: {f1:.4f}")
-        print(f"  Best params: {best_params}")
 
-        # Save per-fold metrics (auc omitted: undefined per fold in LOOCV)
         fold_metrics = {
             "fold": fold_idx + 1,
             "held_out_patient": test_patient,
@@ -416,7 +481,6 @@ def run_loocv(config: Config) -> None:
             "precision": prec,
             "recall": rec,
             "n_test_patches": len(test_idx),
-            "best_params": best_params,
         }
         metrics_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_metrics.json"
@@ -426,57 +490,44 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {metrics_path}")
         all_fold_metrics.append(fold_metrics)
 
-        # Save model (fitted pipeline: scaler + XGBoost for reproducible inference)
-        model_obj = {"pipeline": pipeline}
         model_path = os.path.join(
-            config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pkl"
+            config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pt"
         )
-        with open(model_path, "wb") as f:
-            pickle.dump(model_obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+        ckpt = {
+            "state_dict": model.state_dict(),
+            "input_dim": input_dim,
+            "hidden_dim": config.hidden_dim,
+            "num_classes": num_classes,
+            "dropout": config.dropout,
+        }
+        torch.save(ckpt, model_path)
         print(f"  Saved: {model_path}")
 
-        # Optional wandb
-        if config.use_wandb:
+        if wandb_run is not None:
             try:
                 import wandb
-                wandb.init(
-                    project=config.wandb_project,
-                    name=f"fold_{fold_idx + 1:02d}_patient_{test_patient}",
-                    config={
-                        "h5_path": config.h5_path,
-                        "fold_index": fold_idx + 1,
-                        "held_out_patient": test_patient,
-                        "seed": SEED,
-                        "inner_cv": config.inner_cv,
-                        "n_iter": config.n_iter,
-                        "use_scale": config.use_scale,
-                        "best_params": best_params,
-                    },
-                    tags=["XGBoost", "LOOCV"],
-                )
-                wandb.log(
-                    {
-                        "fold/accuracy": acc,
-                        "fold/f1": f1,
-                        "fold/precision": prec,
-                        "fold/recall": rec,
-                    }
-                )
-                wandb.log({"predictions": wandb.Table(dataframe=results_df)})
-                wandb.run.summary.update(
-                    {
-                        "accuracy": acc,
-                        "f1": f1,
-                        "precision": prec,
-                        "recall": rec,
-                        "predictions_file": csv_path,
-                    }
-                )
-                wandb.finish()
+                wandb_run.log({
+                    "fold/accuracy": acc,
+                    "fold/f1": f1,
+                    "fold/precision": prec,
+                    "fold/recall": rec,
+                    "fold/accuracy_train": acc_train,
+                    "fold/f1_train": f1_train,
+                    "fold/precision_train": prec_train,
+                    "fold/recall_train": rec_train,
+                })
+                wandb_run.log({"predictions": wandb.Table(dataframe=results_df)})
+                wandb_run.summary.update({
+                    "accuracy": acc,
+                    "f1": f1,
+                    "precision": prec,
+                    "recall": rec,
+                    "predictions_file": csv_path,
+                })
+                wandb_run.finish()
             except ImportError:
                 pass
 
-    # Save final metrics across all runs
     if all_fold_metrics:
         metrics_df = pd.DataFrame(all_fold_metrics)
         metrics_df.to_csv(
@@ -485,8 +536,6 @@ def run_loocv(config: Config) -> None:
         )
         print(f"\nSaved: {os.path.join(config.output_dir, 'per_fold_metrics.csv')}")
 
-        # Pool all held-out predictions; compute ALL final metrics from pooled data
-        # (AUC undefined per-fold in LOOCV; for consistency, acc/f1/prec/rec also pooled)
         all_results_df = pd.concat(all_fold_results, ignore_index=True)
         y_true = all_results_df["correct_label"].values
         y_pred = all_results_df["prediction"].values
@@ -499,14 +548,18 @@ def run_loocv(config: Config) -> None:
         auc_patch: Optional[float]
         if len(np.unique(y_true)) >= 2:
             auc_patch = float(roc_auc_score(y_true, all_results_df["prob_class_1"].values))
+            if auc_patch < 0.5:
+                print(
+                    f"\n  NOTE: AUC={auc_patch:.4f} < 0.5. The model's P(non-responder) scores "
+                    "are higher for actual responders than non-responders."
+                )
         else:
-            auc_patch = None  # undefined when only one class
+            auc_patch = None
 
         all_results_path = os.path.join(config.output_dir, "all_results.csv")
         all_results_df.to_csv(all_results_path, index=False)
         print(f"Saved: {all_results_path}")
 
-        # Save pooled test metrics (all held-out patients at patch level)
         overall_test_pooled = {
             "accuracy": round(acc_pooled, 6),
             "f1": round(f1_pooled, 6),
@@ -522,7 +575,6 @@ def run_loocv(config: Config) -> None:
             json.dump(overall_test_pooled, f, indent=2)
         print(f"Saved: {overall_test_pooled_path}")
 
-        # Overall train metrics (mean and std across folds)
         if all_fold_train_metrics:
             train_metrics_df = pd.DataFrame(all_fold_train_metrics)
             train_numeric = ["accuracy", "f1", "precision", "recall"]
@@ -531,7 +583,6 @@ def run_loocv(config: Config) -> None:
             train_mean = {k: round(v, 6) for k, v in train_mean.items()}
             train_std = {k: round(v, 6) for k, v in train_std.items()}
 
-            # AUC: mean/std only over folds where AUC is defined
             auc_vals = [m["auc"] for m in all_fold_train_metrics if m["auc"] is not None]
             if auc_vals:
                 auc_mean = round(float(np.mean(auc_vals)), 6)
@@ -552,7 +603,6 @@ def run_loocv(config: Config) -> None:
                 json.dump(overall_train, f, indent=2)
             print(f"Saved: {overall_train_path}")
 
-        # summary: all metrics from pooled held-out predictions (no std for single pooled computation)
         numeric_cols = ["accuracy", "f1", "precision", "recall", "auc_patch"]
         summary = {
             "mean": {
@@ -565,7 +615,6 @@ def run_loocv(config: Config) -> None:
             "std": {m: 0.0 for m in numeric_cols},
         }
 
-        # per_fold_summary: mean ± std of per-fold patch metrics (for reference)
         per_fold_numeric = ["accuracy", "f1", "precision", "recall"]
         per_fold_summary = {
             "mean": metrics_df[per_fold_numeric].mean().to_dict(),
@@ -614,6 +663,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "xgb_classifier_loocv.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "mlp_classifier_loocv.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

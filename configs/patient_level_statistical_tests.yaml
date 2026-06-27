@@ -1,8 +1,18 @@
-# Set predictions_csv before running (patient_level_predictions.csv).
+# --- Required ---
+# Path to patient_level_predictions.csv (output of aggregate_patient_predictions.py)
 predictions_csv: ""
+# Path to final_metrics.json for the same experiment (optional, enriches output)
 metrics_json: null
+# Output directory for plots and JSON results (null = same directory as predictions_csv)
 output_dir: null
+
+# --- Bootstrap confidence intervals ---
 n_bootstrap: 2000
 bootstrap_seed: 42
+
+# --- Permutation test ---
 n_permutations: 1000
+
+# --- AUC comparison (DeLong test, requires MLstatkit) ---
+# Path to a second patient_level_predictions.csv to compare against
 compare_with: null

@@ -1,21 +1,28 @@
 import json
 import os
 import random
-import sys
 import hashlib
+import sys
 import pickle
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import h5py
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn as nn
-from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.model_selection import (
+    LeaveOneGroupOut,
+    GridSearchCV,
+    ParameterGrid,
+    StratifiedGroupKFold,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -31,52 +38,21 @@ except ImportError:
     def tqdm(iterable, desc="", **kwargs):
         return iterable
 
-from uni.downstream.eval_patch_features.logistic_regression import (  # type: ignore[import-untyped]
-    LogisticRegression as _UNILogisticRegressionBase,
-)
-
 SEED = 42
 random.seed(SEED)
 np.random.seed(SEED)
-torch.manual_seed(SEED)
-torch.cuda.manual_seed_all(SEED)
 
 
-def _setup_balanced_weights(labels: torch.Tensor, device: torch.device) -> nn.CrossEntropyLoss:
-    """Compute balanced class weights. bincount[i]=count of class i; weight[i] for class i."""
-    labels_np = labels.cpu().numpy()
-    counts = np.bincount(labels_np)
-    n_samples = len(labels_np)
-    n_classes = len(counts)
-    weights = n_samples / (n_classes * np.maximum(counts, 1))
-    weight_tensor = torch.tensor(weights, dtype=torch.float32).to(device)
-    return nn.CrossEntropyLoss(weight=weight_tensor)
+# ================================================================================================
+# DEFAULT HYPERPARAMETER GRID
+# ================================================================================================
 
-
-class UNILogisticRegression(_UNILogisticRegressionBase):
-    """
-    UNI's LogisticRegression with class_weight='balanced' support.
-    Injects a weighted CrossEntropyLoss before calling UNI's fit.
-    """
-
-    def __init__(
-        self,
-        C: float = 1.0,
-        max_iter: int = 1000,
-        verbose: bool = False,
-        random_state: int = 42,
-        class_weight: Optional[str] = None,
-        **kwargs,
-    ):
-        self.class_weight = class_weight  # None or "balanced"
-        super().__init__(
-            C=C, max_iter=max_iter, verbose=verbose, random_state=random_state, **kwargs
-        )
-
-    def fit(self, feats: torch.Tensor, labels: torch.Tensor) -> "UNILogisticRegression":
-        if self.class_weight == "balanced":
-            self.loss_func = _setup_balanced_weights(labels, self.device)
-        return super().fit(feats, labels)
+# Use svc__ prefix for Pipeline; scaler is fit per inner fold to avoid data leakage
+DEFAULT_PARAM_GRID = {
+    "svc__C": [0.01, 0.1, 1, 10],
+    "svc__kernel": ["linear"],
+    "svc__class_weight": ["balanced"],
+}
 
 
 # ================================================================================================
@@ -87,24 +63,19 @@ class UNILogisticRegression(_UNILogisticRegressionBase):
 @dataclass
 class Config:
     h5_path: str = ""
-    output_dir: str = "Results/linear_probe_uni_results"
-    experiment_name: str = ""
-    C: Optional[float] = None  # If None, use UNI formula: (feat_dim * num_classes) / 100
-    max_iter: int = 1000
-    wandb_project: str = "UNI-Linear-Probe-LOOCV"
-    use_wandb: bool = True
+    output_dir: str = "Results/svm_classifier_loocv_results"
     response_column: str = "clinical_response"
-    label_mapping: Optional[Dict[str, int]] = None
-
-    def __post_init__(self):
-        if self.label_mapping is None:
-            self.label_mapping = {"responder": 0, "non-responder": 1}
-        if self.experiment_name:
-            self.output_dir = os.path.join(self.output_dir, self.experiment_name)
+    label_mapping: Dict[str, int] = field(default_factory=lambda: {"responder": 0, "non-responder": 1})
+    param_grid: Dict[str, List[Any]] = field(default_factory=lambda: dict(DEFAULT_PARAM_GRID))
+    inner_cv: int = 3
+    skip_hp_tuning: bool = False
+    use_scale: bool = True
+    wandb_project: str = "SVM-Classifier-LOOCV"
+    use_wandb: bool = True
 
 
 # ================================================================================================
-# METADATA LOADING (simplified from uni_feature_classifier_cv)
+# METADATA LOADING
 # ================================================================================================
 
 
@@ -167,6 +138,7 @@ def load_h5_data(
     with h5py.File(h5_path, "r") as f:
         features = np.array(f["features"][:], dtype=np.float32)
     metadata_df = load_metadata_with_caching(h5_path)
+
     if len(metadata_df) != features.shape[0]:
         raise ValueError(
             f"Metadata row count ({len(metadata_df)}) must match feature count ({features.shape[0]}). "
@@ -195,12 +167,12 @@ def get_patch_id(meta_row: pd.Series, idx: int) -> str:
 
 def run_loocv(config: Config) -> None:
     print("=" * 80)
-    print("UNI Linear Probe - Leave-One-Patient-Out (LOOCV)")
+    print("SVM Classifier - Leave-One-Patient-Out (LOOCV)")
     print("=" * 80)
-    print("Logistic regression: UNI (class_weight=balanced)")
+    print("sklearn SVC with GridSearchCV, class_weight=balanced" if not config.skip_hp_tuning else "sklearn SVC (no hyperparameter tuning)")
     print(f"H5 path: {config.h5_path}")
     print(f"Output dir: {config.output_dir}")
-    print(f"C=(feat_dim*n_classes)/100 (UNI formula), max_iter={config.max_iter}, class_weight=balanced")
+    print(f"Inner CV folds: {config.inner_cv}")
     print()
 
     os.makedirs(config.output_dir, exist_ok=True)
@@ -229,62 +201,51 @@ def run_loocv(config: Config) -> None:
         print(f"FOLD {fold_idx + 1}/{len(fold_splits)} - Held-out patient: {test_patient}")
         print("=" * 80)
 
-        X_train = torch.from_numpy(features[train_idx]).float()
-        y_train = torch.from_numpy(labels[train_idx]).long()
-        X_test = torch.from_numpy(features[test_idx]).float()
+        X_train = features[train_idx].astype(np.float64)
+        y_train = labels[train_idx]
+        X_test = features[test_idx].astype(np.float64)
         y_test = labels[test_idx]
 
         if len(np.unique(y_train)) < 2:
             print(f"  Skipping fold {fold_idx + 1}: train set has only one class")
-            # Skipped folds do not add to all_fold_results; global AUC is over non-skipped patients only
             continue
 
-        # C (cost) as per UNI linear_probe.py: cost = (feat_dim * num_classes) / 100
-        # https://github.com/mahmoodlab/UNI/blob/main/uni/downstream/eval_patch_features/linear_probe.py
-        if config.C is not None:
-            C = config.C
+        # Pipeline: optional scaler fit per inner fold (GridSearchCV) to avoid leakage
+        preprocess: Any = StandardScaler() if config.use_scale else "passthrough"
+        pipe = Pipeline([
+            ("scaler", preprocess),
+            ("svc", SVC(probability=True, random_state=SEED)),
+        ])
+
+        if config.skip_hp_tuning:
+            # Fit directly with first param combination (no inner CV)
+            first_params = list(ParameterGrid(config.param_grid))[0]
+            pipe.set_params(**first_params)
+            pipe.fit(X_train, y_train)
+            pipeline = pipe
+            best_params = dict(first_params)
         else:
-            num_classes_train = len(set(y_train.cpu().numpy()))
-            C = (X_train.shape[1] * num_classes_train) / 100
+            # Inner CV respects patient groupings to avoid patient-level leakage
+            groups_train = groups[train_idx]
+            cv_inner = StratifiedGroupKFold(
+                n_splits=config.inner_cv, shuffle=True, random_state=SEED
+            )
+            grid = GridSearchCV(
+                pipe,
+                param_grid=config.param_grid,
+                cv=cv_inner,
+                scoring="roc_auc",
+                n_jobs=20,
+                refit=True,
+                verbose=1,
+            )
+            grid.fit(X_train, y_train, groups=groups_train)
+            pipeline = grid.best_estimator_
+            best_params = dict(grid.best_params_)
 
-        # Optional wandb (wrapped in try/except so offline/unauthenticated does not crash)
-        wandb_ok = False
-        if config.use_wandb:
-            try:
-                import wandb
-                wandb.init(
-                    project=config.wandb_project,
-                    name=f"fold_{fold_idx + 1:02d}_patient_{test_patient}",
-                    config={
-                        "h5_path": config.h5_path,
-                        "C": C,
-                        "C_source": "UNI_formula" if config.C is None else "override",
-                        "max_iter": config.max_iter,
-                        "fold_index": fold_idx + 1,
-                        "held_out_patient": test_patient,
-                        "seed": SEED,
-                        "class_weight": "balanced",
-                    },
-                    tags=["linear_probe", "UNI", "LOOCV"],
-                )
-                wandb_ok = True
-            except Exception:
-                pass
-
-        # Train UNI logistic regression (C from UNI formula)
-        clf = UNILogisticRegression(
-            C=C,
-            max_iter=config.max_iter,
-            verbose=False,
-            random_state=SEED,
-            class_weight="balanced",
-        )
-        clf.fit(X_train, y_train)
-
-        # Predict
-        with torch.no_grad():
-            probs = clf.predict_proba(X_test).cpu().numpy()
-        preds = np.argmax(probs, axis=1)
+        # Predict (pipeline applies scaler then SVC)
+        probs = pipeline.predict_proba(X_test)
+        preds = pipeline.predict(X_test)
 
         # Build results DataFrame: patient_id, patch_id, correct_label, probability_of_label,
         # prob_class_1 (for patch-level AUC), prediction
@@ -293,7 +254,7 @@ def run_loocv(config: Config) -> None:
             meta_row = metadata_df.iloc[global_idx]
             label = int(y_test[i])
             prob_of_label = float(probs[i, label])
-            prob_class_1 = float(probs[i, 1])
+            prob_class_1 = float(probs[i, 1])  # P(non-responder), for patch-level AUC
             pred = int(preds[i])
             patch_id = get_patch_id(meta_row, global_idx)
             patient_id = str(meta_row["case_id"])
@@ -321,13 +282,12 @@ def run_loocv(config: Config) -> None:
         all_fold_results.append(results_df)
 
         # Train predictions for per-fold train metrics and overfitting check
-        with torch.no_grad():
-            probs_train = clf.predict_proba(X_train).cpu().numpy()
-        preds_train = np.argmax(probs_train, axis=1)
+        probs_train = pipeline.predict_proba(X_train)
+        preds_train = pipeline.predict(X_train)
         train_rows = []
         for i, global_idx in enumerate(train_idx):
             meta_row = metadata_df.iloc[global_idx]
-            label = int(y_train[i].item())
+            label = int(y_train[i])
             prob_class_1 = float(probs_train[i, 1])
             pred = int(preds_train[i])
             patch_id = get_patch_id(meta_row, global_idx)
@@ -345,14 +305,13 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {train_csv_path}")
 
         # Compute per-fold train metrics (AUC, F1, Precision, Recall, Accuracy)
-        y_train_np = y_train.cpu().numpy()
-        acc_train = float(accuracy_score(y_train_np, preds_train))
-        f1_train = float(f1_score(y_train_np, preds_train, zero_division=0))
-        prec_train = float(precision_score(y_train_np, preds_train, zero_division=0))
-        rec_train = float(recall_score(y_train_np, preds_train, zero_division=0))
+        acc_train = float(accuracy_score(y_train, preds_train))
+        f1_train = float(f1_score(y_train, preds_train, zero_division=0))
+        prec_train = float(precision_score(y_train, preds_train, zero_division=0))
+        rec_train = float(recall_score(y_train, preds_train, zero_division=0))
         auc_train: Optional[float] = None
-        if len(np.unique(y_train_np)) >= 2:
-            auc_train = float(roc_auc_score(y_train_np, probs_train[:, 1]))
+        if len(np.unique(y_train)) >= 2:
+            auc_train = float(roc_auc_score(y_train, probs_train[:, 1]))
 
         fold_train_metrics = {
             "fold": fold_idx + 1,
@@ -379,6 +338,7 @@ def run_loocv(config: Config) -> None:
         rec = recall_score(y_test, preds, zero_division=0)
 
         print(f"  Accuracy: {acc:.4f}, F1: {f1:.4f}")
+        print(f"  Best params: {best_params}")
 
         # Save per-fold metrics (auc omitted: undefined per fold in LOOCV)
         fold_metrics = {
@@ -389,6 +349,7 @@ def run_loocv(config: Config) -> None:
             "precision": prec,
             "recall": rec,
             "n_test_patches": len(test_idx),
+            "best_params": best_params,
         }
         metrics_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_metrics.json"
@@ -398,18 +359,32 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {metrics_path}")
         all_fold_metrics.append(fold_metrics)
 
-        # Save model
+        # Save model (fitted pipeline: scaler + SVC for reproducible inference)
+        model_obj = {"pipeline": pipeline}
         model_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pkl"
         )
         with open(model_path, "wb") as f:
-            pickle.dump(clf, f, protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.dump(model_obj, f, protocol=pickle.HIGHEST_PROTOCOL)
         print(f"  Saved: {model_path}")
 
-        # Log to wandb (only if init succeeded)
-        if wandb_ok:
+        # Optional wandb
+        if config.use_wandb:
             try:
                 import wandb
+                wandb.init(
+                    project=config.wandb_project,
+                    name=f"fold_{fold_idx + 1:02d}_patient_{test_patient}",
+                    config={
+                        "h5_path": config.h5_path,
+                        "fold_index": fold_idx + 1,
+                        "held_out_patient": test_patient,
+                        "seed": SEED,
+                        "inner_cv": config.inner_cv,
+                        "best_params": best_params,
+                    },
+                    tags=["SVM", "LOOCV"],
+                )
                 wandb.log(
                     {
                         "fold/accuracy": acc,
@@ -429,7 +404,7 @@ def run_loocv(config: Config) -> None:
                     }
                 )
                 wandb.finish()
-            except Exception:
+            except ImportError:
                 pass
 
     # Save final metrics across all runs
@@ -454,7 +429,14 @@ def run_loocv(config: Config) -> None:
 
         auc_patch: Optional[float]
         if len(np.unique(y_true)) >= 2:
-            auc_patch = float(roc_auc_score(y_true, all_results_df["prob_class_1"].values))
+            y_score = all_results_df["prob_class_1"].values
+            auc_patch = float(roc_auc_score(y_true, y_score))
+            if auc_patch < 0.5:
+                print(
+                    f"\n  NOTE: AUC={auc_patch:.4f} < 0.5. The model's P(non-responder) scores "
+                    "are higher for actual responders than non-responders, indicating poor "
+                    "calibration or near-chance discrimination."
+                )
         else:
             auc_patch = None  # undefined when only one class
 
@@ -570,6 +552,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "linear_probe_uni_loocv.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "svm_classifier_loocv.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

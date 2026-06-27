@@ -1,22 +1,26 @@
-# Set h5_path to your feature file before running.
-h5_path: /path/to/your/features.h5  # Set to your MIL-aggregated or slide-level H5
-output_dir: Results/results_slide
-experiment_name: "xgb_slide_512_no3364"
+# --- Required ---
+h5_path: ""
+output_dir: ""
+
+# --- Labels ---
 response_column: clinical_response
 label_mapping:
   responder: 0
   non-responder: 1
+
+# --- Hyperparameter search ---
 param_grid:
-  xgb__n_estimators: [50]
-  xgb__max_depth: [1]
-  xgb__learning_rate: [0.1]
-  xgb__subsample: [0.8]
-  xgb__colsample_bytree: [0.8]
-  xgb__min_child_weight: [1]
-  xgb__reg_lambda: [5.0, 10.0]
-  xgb__reg_alpha: [0.1, 1.0]
+  xgb__n_estimators: [50, 100, 200]
+  xgb__max_depth: [1, 2, 3]
+  xgb__learning_rate: [0.01, 0.05, 0.1]
+  xgb__subsample: [0.6, 0.8, 1.0]
+  xgb__colsample_bytree: [0.6, 0.8, 1.0]
+  xgb__reg_lambda: [1.0, 5.0, 10.0]
+  xgb__reg_alpha: [0.0, 0.1, 1.0]
 inner_cv: 3
-n_iter: 10
+n_iter: 20
 use_scale: true
-wandb_project: XGBoost-Slide-LOOCV-no3364-512
-use_wandb: true
+
+# --- Experiment tracking (optional) ---
+use_wandb: false
+wandb_project: ""

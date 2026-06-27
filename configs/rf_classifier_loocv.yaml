@@ -1,21 +1,26 @@
-# Set h5_path to your feature file before running.
-h5_path: /path/to/your/features.h5  # Set to your MIL-aggregated or slide-level H5
-output_dir: Results/results_slide
-experiment_name: "rf_slide_512_no3364"
+# --- Required ---
+h5_path: ""
+output_dir: ""
+
+# --- Labels ---
 response_column: clinical_response
 label_mapping:
   responder: 0
   non-responder: 1
+
+# --- Hyperparameter search ---
 param_grid:
   rf__n_estimators: [100, 200, 300]
-  rf__max_depth: [3, 4, 5]
-  rf__min_samples_split: [4, 6, 8]
-  rf__min_samples_leaf: [3, 4, 5]
-  rf__max_features: [sqrt, log2, 0.3]
+  rf__max_depth: [3, 5, 7]
+  rf__min_samples_split: [2, 4, 6]
+  rf__min_samples_leaf: [1, 2, 4]
+  rf__max_features: [sqrt, log2]
   rf__class_weight: [balanced]
 inner_cv: 3
-n_iter: 10
+n_iter: 20            # random search iterations
 use_scale: true
-n_jobs: 30
-wandb_project: RF-Slide-LOOCV-no3364-512
-use_wandb: true
+n_jobs: -1
+
+# --- Experiment tracking (optional) ---
+use_wandb: false
+wandb_project: ""

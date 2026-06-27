@@ -1,8 +1,14 @@
-# Set input_dir before running.
+# --- Required ---
+# Directory containing fold_XX_patient_YY.csv files (or all_results.csv)
 input_dir: ""
+# Directory where patient_level_predictions.csv and metrics will be saved (null = same as input_dir)
 output_dir: null
+
+# --- Column names (match the classifier output CSVs) ---
 patient_col: patient_id
 label_col: correct_label
 prob_col: prob_class_1
+
+# --- Decision threshold ---
 threshold: 0.5
-threshold_method: fixed
+threshold_method: fixed   # fixed | youden (Youden's J from train predictions)

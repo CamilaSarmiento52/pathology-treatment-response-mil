@@ -1,6 +1,13 @@
-# Set paths before running (feature_path: file or directory of .h5).
-feature_path: "/path/to/your/features.h5"  # Set to your extracted features H5
-output_dir: "/path/to/your/mil_features"
+# --- Required ---
+# Path to patch-level H5 features (output of extract_uni/gigapath_features.py)
+feature_path: ""
+# Directory where aggregated patient-level H5 files will be saved
+output_dir: ""
+
+# --- Aggregation strategies to compute ---
+# mean: average all patches per patient
+# max: element-wise max across patches per patient
+# mean_max: concatenation of mean and max (doubles feature dim)
 methods:
   - mean
   - max

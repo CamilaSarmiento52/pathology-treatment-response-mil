@@ -1,27 +1,27 @@
 import json
 import os
 import random
-import hashlib
 import sys
+import hashlib
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
-from yaml_dataclass import load_dataclass_yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.yaml_dataclass import load_dataclass_yaml
 
 import h5py
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import (
     LeaveOneGroupOut,
-    GridSearchCV,
-    ParameterGrid,
+    RandomizedSearchCV,
     StratifiedGroupKFold,
 )
+
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -29,7 +29,8 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-
+from xgboost import XGBClassifier
+ 
 try:
     from tqdm import tqdm
 except ImportError:
@@ -46,11 +47,16 @@ np.random.seed(SEED)
 # DEFAULT HYPERPARAMETER GRID
 # ================================================================================================
 
-# Use svc__ prefix for Pipeline; scaler is fit per inner fold to avoid data leakage
+
 DEFAULT_PARAM_GRID = {
-    "svc__C": [0.01, 0.1, 1, 10],
-    "svc__kernel": ["linear"],
-    "svc__class_weight": ["balanced"],
+    "xgb__n_estimators": [50],
+    "xgb__max_depth": [1],
+    "xgb__learning_rate": [0.1],
+    "xgb__subsample": [0.8],
+    "xgb__colsample_bytree": [0.8],
+    "xgb__min_child_weight": [1],
+    "xgb__reg_lambda": [5.0, 10.0],
+    "xgb__reg_alpha": [0.1, 1.0],
 }
 
 
@@ -62,15 +68,20 @@ DEFAULT_PARAM_GRID = {
 @dataclass
 class Config:
     h5_path: str = ""
-    output_dir: str = "Results/svm_classifier_loocv_results"
+    output_dir: str = "Results/xgb_classifier_loocv_results"
+    experiment_name: str = ""
     response_column: str = "clinical_response"
     label_mapping: Dict[str, int] = field(default_factory=lambda: {"responder": 0, "non-responder": 1})
     param_grid: Dict[str, List[Any]] = field(default_factory=lambda: dict(DEFAULT_PARAM_GRID))
     inner_cv: int = 3
-    skip_hp_tuning: bool = False
+    n_iter: int = 10
     use_scale: bool = True
-    wandb_project: str = "SVM-Classifier-LOOCV"
+    wandb_project: str = "XGBoost-Classifier-LOOCV"
     use_wandb: bool = True
+
+    def __post_init__(self):
+        if self.experiment_name:
+            self.output_dir = os.path.join(self.output_dir, self.experiment_name)
 
 
 # ================================================================================================
@@ -166,12 +177,12 @@ def get_patch_id(meta_row: pd.Series, idx: int) -> str:
 
 def run_loocv(config: Config) -> None:
     print("=" * 80)
-    print("SVM Classifier - Leave-One-Patient-Out (LOOCV)")
+    print("XGBoost Classifier - Leave-One-Patient-Out (LOOCV)")
     print("=" * 80)
-    print("sklearn SVC with GridSearchCV, class_weight=balanced" if not config.skip_hp_tuning else "sklearn SVC (no hyperparameter tuning)")
+    print("XGBClassifier with RandomizedSearchCV")
     print(f"H5 path: {config.h5_path}")
     print(f"Output dir: {config.output_dir}")
-    print(f"Inner CV folds: {config.inner_cv}")
+    print(f"Inner CV folds: {config.inner_cv}, n_iter: {config.n_iter}, StandardScaler: {config.use_scale}")
     print()
 
     os.makedirs(config.output_dir, exist_ok=True)
@@ -186,6 +197,41 @@ def run_loocv(config: Config) -> None:
     print(f"Loaded {len(features)} patches from {n_patients} patients")
     print(f"Feature dim: {features.shape[1]}")
     print(f"Label distribution: {dict(zip(*np.unique(labels, return_counts=True)))}")
+    print()
+
+    # --- DIAGNOSTIC: Cause 1 – Check if any case_id has multiple labels ---
+    patient_label_df = metadata_df[["case_id", "label"]].drop_duplicates()
+    multi_label_patients = patient_label_df.groupby("case_id").filter(lambda g: g["label"].nunique() > 1)
+    if len(multi_label_patients) > 0:
+        print("WARNING: The following patients have MULTIPLE labels (breaks StratifiedGroupKFold):")
+        for pid, grp in multi_label_patients.groupby("case_id"):
+            print(f"  case_id={pid} -> labels: {sorted(grp['label'].unique().tolist())}")
+        print()
+    else:
+        print("CHECK 1 PASSED: Every case_id maps to exactly one label.")
+
+    # --- DIAGNOSTIC: Cause 2 – Verify groups alignment ---
+    mismatches = []
+    for i in range(min(len(groups), len(metadata_df))):
+        meta_case = str(metadata_df.iloc[i]["case_id"])
+        if groups[i] != meta_case:
+            mismatches.append((i, groups[i], meta_case))
+    if mismatches:
+        print(f"WARNING: groups array mismatches metadata in {len(mismatches)} rows. First 5:")
+        for idx, g, m in mismatches[:5]:
+            print(f"  row {idx}: groups='{g}', metadata case_id='{m}'")
+        print()
+    else:
+        print("CHECK 2 PASSED: groups array matches metadata case_id for all rows.")
+
+    # --- DIAGNOSTIC: Per-patient label summary ---
+    print("\nPer-patient label summary:")
+    for pid in sorted(unique_patients):
+        mask = groups == pid
+        plabels = labels[mask]
+        unique_l, counts_l = np.unique(plabels, return_counts=True)
+        label_str = ", ".join(f"class {cls}: {cnt}" for cls, cnt in zip(unique_l, counts_l))
+        print(f"  {pid}: {label_str} ({plabels.shape[0]} patches)")
     print()
 
     logo = LeaveOneGroupOut()
@@ -205,55 +251,78 @@ def run_loocv(config: Config) -> None:
         X_test = features[test_idx].astype(np.float64)
         y_test = labels[test_idx]
 
-        if len(np.unique(y_train)) < 2:
-            print(f"  Skipping fold {fold_idx + 1}: train set has only one class")
-            continue
+        # Class weighting for imbalanced responder/non-responder (rectal cancer cohorts)
+        n_neg = np.sum(y_train == 0)
+        n_pos = np.sum(y_train == 1)
+        scale_pos_weight = n_neg / n_pos if n_pos > 0 else 1.0
+        print(f"  Class balance: n_neg={n_neg}, n_pos={n_pos} -> scale_pos_weight={scale_pos_weight:.2f}")
 
-        # Pipeline: optional scaler fit per inner fold (GridSearchCV) to avoid leakage
-        preprocess: Any = StandardScaler() if config.use_scale else "passthrough"
+        # Pipeline: scaler fit per inner fold to avoid data leakage in RandomizedSearchCV 
+        preprocess = StandardScaler() if config.use_scale else "passthrough"
         pipe = Pipeline([
             ("scaler", preprocess),
-            ("svc", SVC(probability=True, random_state=SEED)),
+            (
+                "xgb",
+                XGBClassifier(
+                    verbosity=0,
+                    random_state=SEED,
+                    eval_metric="logloss",
+                    scale_pos_weight=scale_pos_weight,
+                    nthread=1,
+                ),
+            ),
         ])
-
-        if config.skip_hp_tuning:
-            # Fit directly with first param combination (no inner CV)
-            first_params = list(ParameterGrid(config.param_grid))[0]
-            pipe.set_params(**first_params)
-            pipe.fit(X_train, y_train)
-            pipeline = pipe
-            best_params = dict(first_params)
-        else:
-            # Inner CV respects patient groupings to avoid patient-level leakage
-            groups_train = groups[train_idx]
-            cv_inner = StratifiedGroupKFold(
-                n_splits=config.inner_cv, shuffle=True, random_state=SEED
+        # Inner CV respects patient groupings to avoid patient-level leakage
+        groups_train = groups[train_idx]
+        cv_inner = StratifiedGroupKFold(
+            n_splits=config.inner_cv, shuffle=True, random_state=SEED
+        )
+        # --- DIAGNOSTIC: Cause 3 – Inner fold class distribution ---
+        print("  Inner CV splits (validation set):")
+        for inner_fold, (inner_train_idx, inner_val_idx) in enumerate(
+            cv_inner.split(X_train, y_train, groups=groups_train)
+        ):
+            val_patients = np.unique(groups_train[inner_val_idx])
+            val_labels = y_train[inner_val_idx]
+            n_class0 = int((val_labels == 0).sum())
+            n_class1 = int((val_labels == 1).sum())
+            train_labels_inner = y_train[inner_train_idx]
+            n_train0 = int((train_labels_inner == 0).sum())
+            n_train1 = int((train_labels_inner == 1).sum())
+            single_class_flag = " *** SINGLE CLASS ***" if n_class0 == 0 or n_class1 == 0 else ""
+            print(
+                f"    Inner fold {inner_fold + 1}: "
+                f"val_patients={val_patients.tolist()}, "
+                f"val(class0={n_class0}, class1={n_class1}), "
+                f"train(class0={n_train0}, class1={n_train1})"
+                f"{single_class_flag}"
             )
-            grid = GridSearchCV(
-                pipe,
-                param_grid=config.param_grid,
-                cv=cv_inner,
-                scoring="roc_auc",
-                n_jobs=20,
-                refit=True,
-                verbose=1,
-            )
-            grid.fit(X_train, y_train, groups=groups_train)
-            pipeline = grid.best_estimator_
-            best_params = dict(grid.best_params_)
+        grid = RandomizedSearchCV(
+            pipe,
+            param_distributions=config.param_grid,
+            n_iter=config.n_iter,
+            cv=cv_inner,
+            scoring="roc_auc",
+            n_jobs=30,
+            refit=True,
+            random_state=SEED,
+            error_score=np.nan,
+        )
+        grid.fit(X_train, y_train, groups=groups_train)  # groups avoid patient leakage in inner CV
+        pipeline = grid.best_estimator_
+        best_params = dict(grid.best_params_)
 
-        # Predict (pipeline applies scaler then SVC)
+        # Predict (pipeline applies scaler then XGBoost)
         probs = pipeline.predict_proba(X_test)
         preds = pipeline.predict(X_test)
 
-        # Build results DataFrame: patient_id, patch_id, correct_label, probability_of_label,
-        # prob_class_1 (for patch-level AUC), prediction
+        # Build results DataFrame: patient_id, patch_id, correct_label, probability_of_label
         rows = []
         for i, global_idx in enumerate(test_idx):
             meta_row = metadata_df.iloc[global_idx]
             label = int(y_test[i])
             prob_of_label = float(probs[i, label])
-            prob_class_1 = float(probs[i, 1])  # P(non-responder), for patch-level AUC
+            prob_class_1 = float(probs[i, 1])  # P(non-responder)
             pred = int(preds[i])
             patch_id = get_patch_id(meta_row, global_idx)
             patient_id = str(meta_row["case_id"])
@@ -358,7 +427,7 @@ def run_loocv(config: Config) -> None:
         print(f"  Saved: {metrics_path}")
         all_fold_metrics.append(fold_metrics)
 
-        # Save model (fitted pipeline: scaler + SVC for reproducible inference)
+        # Save model (fitted pipeline: scaler + XGBoost for reproducible inference)
         model_obj = {"pipeline": pipeline}
         model_path = os.path.join(
             config.output_dir, f"fold_{fold_idx + 1:02d}_patient_{test_patient}_model.pkl"
@@ -380,9 +449,11 @@ def run_loocv(config: Config) -> None:
                         "held_out_patient": test_patient,
                         "seed": SEED,
                         "inner_cv": config.inner_cv,
+                        "n_iter": config.n_iter,
+                        "use_scale": config.use_scale,
                         "best_params": best_params,
                     },
-                    tags=["SVM", "LOOCV"],
+                    tags=["XGBoost", "LOOCV"],
                 )
                 wandb.log(
                     {
@@ -428,14 +499,7 @@ def run_loocv(config: Config) -> None:
 
         auc_patch: Optional[float]
         if len(np.unique(y_true)) >= 2:
-            y_score = all_results_df["prob_class_1"].values
-            auc_patch = float(roc_auc_score(y_true, y_score))
-            if auc_patch < 0.5:
-                print(
-                    f"\n  NOTE: AUC={auc_patch:.4f} < 0.5. The model's P(non-responder) scores "
-                    "are higher for actual responders than non-responders, indicating poor "
-                    "calibration or near-chance discrimination."
-                )
+            auc_patch = float(roc_auc_score(y_true, all_results_df["prob_class_1"].values))
         else:
             auc_patch = None  # undefined when only one class
 
@@ -551,6 +615,6 @@ def main(cfg: Config) -> None:
 
 if __name__ == "__main__":
     cfg_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "configs" / "svm_classifier_loocv.yaml"
+        Path(__file__).resolve().parent.parent / "configs" / "xgb_classifier_loocv.yaml"
     )
     main(load_dataclass_yaml(cfg_path, Config))

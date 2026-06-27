@@ -1,14 +1,25 @@
-metadata_path: /path/to/your/patches/metadata.json  # Set to your patch metadata JSON
-output_dir: extracted_features_gigapath
+# --- Required ---
+# Path to hierarchical patch metadata JSON (output of patch_processing_optimized.py)
+metadata_path: ""
+# Directory where extracted H5 feature files will be saved
+output_dir: ""
+
+# --- Model (HF_TOKEN env var or .hf_token file required) ---
 model_name: "hf_hub:prov-gigapath/prov-gigapath"
 feature_dim: 1536
+
+# --- Extraction ---
 batch_size: 32
 num_workers: 4
+use_mixed_precision: true
+device: auto          # auto | cpu | cuda:0
+
+# --- Filtering (optional) ---
+stain: "H&E"          # only process patches with this stain label
 csv_path: null
-sep_csv: ;
-stain: H&E
+sep_csv: ";"
 case_ids: null
 max_samples: null
-experiment_name: prov_gigapath_extraction_256_False_resize_crop
-device: auto
-use_mixed_precision: true
+
+# --- Output naming ---
+experiment_name: ""

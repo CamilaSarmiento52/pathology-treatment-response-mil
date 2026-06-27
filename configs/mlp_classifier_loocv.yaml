@@ -1,16 +1,21 @@
-# Set h5_path to your feature file before running.
-h5_path: /path/to/your/features.h5  # Set to your MIL-aggregated or slide-level H5
-output_dir: Results/results_slide
-experiment_name: "mlp_slide_512_no3364"
+# --- Required ---
+h5_path: ""
+output_dir: ""
+
+# --- Labels ---
 response_column: clinical_response
 label_mapping:
   responder: 0
   non-responder: 1
-batch_size: 32
-epochs: 20
-lr: 1.0e-4
-weight_decay: 1.0e-3
+
+# --- MLP architecture & training ---
 hidden_dim: 256
 dropout: 0.5
-wandb_project: MLP-Slide-LOOCV-no3364-512
-use_wandb: true
+batch_size: 32
+epochs: 50
+lr: 1.0e-4
+weight_decay: 1.0e-3
+
+# --- Experiment tracking (optional) ---
+use_wandb: false
+wandb_project: ""
