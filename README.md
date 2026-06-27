@@ -156,6 +156,12 @@ Labels: `responder → 0`, `non-responder → 1`. `prob_class_1` is the non-resp
 | Prov-GigaPath (tile) | ViT-g/14 | 1536 | [prov-gigapath](https://huggingface.co/prov-gigapath/prov-gigapath) |
 | Prov-GigaPath (slide) | LongNet | 768 | [prov-gigapath](https://huggingface.co/prov-gigapath/prov-gigapath) |
 
+## References
+
+Chen, R. J., Ding, T., Lu, M. Y., Williamson, D. F. K., Jaume, G., Song, A. H., Chen, B., Zhang, A., Shao, D., Shaban, M., Williams, M., Oldenburg, L., Weishaupt, L. L., Wang, J. J., Vaidya, A., Le, L. P., Gerber, G., Sahai, S., Williams, W., & Mahmood, F. (2024). Towards a general-purpose foundation model for computational pathology. *Nature Medicine*, *30*(3), 850–862. https://doi.org/10.1038/s41591-024-02857-3
+
+Xu, H., Usuyama, N., Bagga, J., Zhang, S., Rao, R., Naumann, T., Wong, C., Gero, Z., González, J., Gu, Y., Xu, Y., Wei, M., Wang, W., Ma, S., Wei, F., Yang, J., Li, C., Gao, J., Rosemon, J., … Poon, H. (2024). A whole-slide foundation model for digital pathology from real-world data. *Nature*, *630*(8015), 181–188. https://doi.org/10.1038/s41586-024-07441-w
+
 ## Project Structure
 
 ```
